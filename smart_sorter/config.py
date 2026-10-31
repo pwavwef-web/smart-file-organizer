@@ -55,9 +55,11 @@ class Settings:
     gemini: GeminiSettings
     notifications: NotificationSettings
     rules: tuple[Rule, ...]
+    cleanup_empty_folders: bool = False
 
 
 _DUPLICATE_POLICIES = {"version", "skip", "separate"}
+DEFAULT_IGNORED_EXTENSIONS = (".crdownload", ".download", ".opdownload", ".part", ".partial", ".tmp")
 
 
 def _expanded_path(value: str, base: Path) -> Path:
@@ -128,10 +130,7 @@ def load_settings(path: Path) -> Settings:
         recursive=bool(raw.get("recursive", False)),
         ignored_extensions=tuple(
             extension.casefold() if extension.startswith(".") else f".{extension.casefold()}"
-            for extension in raw.get(
-                "ignored_extensions",
-                [".crdownload", ".download", ".opdownload", ".part", ".partial", ".tmp"],
-            )
+            for extension in raw.get("ignored_extensions", DEFAULT_IGNORED_EXTENSIONS)
         ),
         ignore_patterns=tuple(str(pattern).casefold() for pattern in raw.get("ignore_patterns", [])),
         include_hidden=bool(raw.get("include_hidden", False)),
@@ -150,4 +149,5 @@ def load_settings(path: Path) -> Settings:
             max_files=max(1, int(notifications_raw.get("max_files", 5))),
         ),
         rules=tuple(sorted(rules, key=lambda rule: rule.priority, reverse=True)),
+        cleanup_empty_folders=bool(raw.get("cleanup_empty_folders", False)),
     )

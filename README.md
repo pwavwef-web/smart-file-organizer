@@ -11,6 +11,39 @@ A Windows-friendly Python organizer that previews every decision before moving a
 
 ## Installation
 
+### Windows desktop app
+
+Run `release/SmartFileOrganizer-Setup-1.1.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+
+The desktop app has six pages, reachable from the sidebar or `Ctrl+1`…`Ctrl+6`:
+
+- **Sort plan**: pick a folder (or a quick pick), preview, then search, filter, sort and review the plan before organizing. Right-click a row to open it, show it in Explorer, change its category, drop it from the plan or tell the sorter to leave that kind of file alone. Moved rows stay visible with a ✓, and a banner offers **Undo** straight away.
+- **Activity**: every batch with local times, status (kept, undone, partly undone), search, CSV export, a per-batch file list, and undo for *any* batch, not just the last.
+- **Insights**: all-time totals, top categories, the last six months, how files were recognized and the busiest folders.
+- **Rules**: add, edit and delete custom rules with validation, try a file to see where it would go, and browse the destination roots.
+- **Settings**: inbox folders, duplicate policy, review threshold, timing, ignore lists, notifications, Gemini, light/dark theme, auto-tidy and opening at sign-in. Saving validates first and keeps `config.json.bak`.
+- **About**: where everything is stored and a health check.
+
+Preview never moves files. **Auto-tidy** (sidebar pill or Settings) sorts new files in your inbox folders while the app is open. Press `F1` for every keyboard shortcut. See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
+
+Settings live in `%LOCALAPPDATA%\Smart File Organizer\config.json` and survive app upgrades and uninstall. Fresh installations use local classification; Gemini is disabled until configured. To import an existing checkout's settings once before launching the installed app:
+
+```powershell
+python -c "from pathlib import Path; from smart_sorter.desktop import prepare_user_config; prepare_user_config(Path('config.json').resolve())"
+```
+
+Import preserves absolute destination paths and the original history file, so desktop and CLI share undo history. Existing desktop settings are never overwritten.
+
+To rebuild on Windows, create `.venv`, install `requirements-build.txt`, install [Inno Setup](https://jrsoftware.org/isdl.php), then run the script below. It finds `ISCC.exe` in `.tools\InnoSetup` or the usual install folders; pass `-InnoCompiler 'C:\path\to\ISCC.exe'` otherwise. The version comes from `smart_sorter/__init__.py`.
+
+```powershell
+.\packaging\build.ps1
+```
+
+Packaging follows the [PyInstaller windowed app options](https://pyinstaller.org/en/stable/usage.html). The installer output is under `release/`. The original command-line workflow remains available below.
+
+### From source
+
 Open PowerShell and clone the repository:
 
 ```powershell
@@ -215,7 +248,11 @@ Additional config knobs:
 - `watch --folder PATH` watches one folder instead of every configured inbox.
 - `watch --recursive` includes subfolders for a watch run.
 - `watch --only-ext` / `watch --category` / `watch --json` use the same filters/output mode continuously.
-- `history --limit N --json` inspects recent move batches.
+- `history --limit N --json` inspects recent move batches, with local times and kept/undone status.
+- `undo --batch ID` restores one specific batch instead of the latest.
+- `stats` (or `stats --json`) prints all-time totals by category and by how files were recognized.
+- `scan --apply --cleanup-empty` removes empty subfolders left behind by a recursive scan.
+- `--version` prints the installed version.
 
 PDF text extraction is optional. Install `pypdf` if you want local PDF keyword matching before Gemini:
 

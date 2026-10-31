@@ -1,0 +1,30 @@
+{
+  "inbox_folders": ["%USERPROFILE%\\Downloads", "%USERPROFILE%\\Desktop", "%USERPROFILE%\\Pictures\\Screenshots"],
+  "library_root": "%USERPROFILE%\\Sorted Files",
+  "default_location": "Library",
+  "on_duplicate": "separate",
+  "minimum_confidence": 0.0,
+  "review_location": "{Library}\\Review\\{category}",
+  "minimum_age_seconds": 15,
+  "scan_interval_seconds": 15,
+  "recursive": false,
+  "ignored_extensions": [".crdownload", ".download", ".opdownload", ".part", ".partial", ".tmp", ".lnk", ".url", ".ini"],
+  "ignore_patterns": ["*.bak", "~*"],
+  "include_hidden": false,
+  "log_file": "history.jsonl",
+  "gemini": {
+    "enabled": false,
+    "model": "gemini-3.6-flash",
+    "send_images": false,
+    "send_pdf_files": false,
+    "send_document_text": false,
+    "suggest_subfolder": false,
+    "max_file_bytes": 12000000
+  },
+  "notifications": {"enabled": true, "max_files": 5},
+  "rules": [
+    {"name": "CVs", "destination": "{Documents}\\Career\\CVs", "keywords": ["curriculum vitae", "resume", "professional profile", "work experience"], "extensions": [".pdf", ".doc", ".docx", ".txt", ".rtf"], "priority": 100},
+    {"name": "Receipts", "destination": "{Documents}\\Finance\\Receipts", "keywords": ["receipt", "payment received", "transaction receipt"], "extensions": [".pdf", ".png", ".jpg", ".jpeg", ".webp"], "priority": 80},
+    {"name": "Invoices", "destination": "{Documents}\\Finance\\Invoices", "keywords": ["invoice", "amount due", "bill to"], "extensions": [".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg"], "priority": 75}
+  ]
+}

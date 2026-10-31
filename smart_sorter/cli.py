@@ -8,10 +8,13 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import notifier
+from . import __version__, notifier
 from .config import Settings, load_settings
+from .formatting import batch_status, format_local_time
+from .insights import summarize
 from .models import PlannedMove
 from .organizer import Organizer
+from .watcher import fresh_files
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -142,6 +145,7 @@ def _print_stats(files: list[Path], moves: list[PlannedMove]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Preview, sort, watch, and undo personal file organization.")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to config.json")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     scan = subparsers.add_parser("scan", help="Scan once; preview unless --apply is supplied")
@@ -154,6 +158,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--json", action="store_true", help="Print planned/applied actions as JSON")
     scan.add_argument("--stats", action="store_true", help="Print scan counts by extension")
     scan.add_argument("--apply", action="store_true", help="Actually move the proposed files")
+    scan.add_argument("--cleanup-empty", action="store_true",
+                      help="After --apply, remove empty subfolders left behind in scanned folders")
 
     watch = subparsers.add_parser("watch", help="Poll configured inboxes; preview unless --apply is supplied")
     watch.add_argument("--folder", help="Watch one folder instead of configured inboxes")
@@ -163,10 +169,13 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--json", action="store_true", help="Print new actions as JSON lines")
     watch.add_argument("--apply", action="store_true", help="Automatically move newly eligible files")
 
-    subparsers.add_parser("undo", help="Undo the latest non-undone move batch")
+    undo = subparsers.add_parser("undo", help="Undo the latest non-undone move batch")
+    undo.add_argument("--batch", help="Undo this batch id instead of the latest one")
     history = subparsers.add_parser("history", help="Show recent move batches")
     history.add_argument("--limit", type=int, default=10, help="Number of batches to show")
     history.add_argument("--json", action="store_true", help="Print history as JSON")
+    stats = subparsers.add_parser("stats", help="Show all-time sorting statistics")
+    stats.add_argument("--json", action="store_true", help="Print statistics as JSON")
     subparsers.add_parser("check", help="Check configuration, folders, roots, and Gemini availability")
     subparsers.add_parser("ui", help="Open the desktop interface")
     return parser
@@ -215,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_check(settings, args.config)
 
     if args.command == "undo":
-        batch_id, count, warnings = organizer.undo_last_batch()
+        batch_id, count, warnings = organizer.undo_batch(args.batch)
         if batch_id is None:
             print("Nothing is available to undo.")
             return 0
@@ -238,9 +247,34 @@ def main(argv: list[str] | None = None) -> int:
                 category_text = ", ".join(f"{name}: {count}" for name, count in sorted(categories.items()))
             else:
                 category_text = ""
-            print(f"{batch.get('timestamp')}  {batch.get('batch_id')}  {batch.get('count')} file(s)")
+            status = batch_status(int(batch.get("count", 0)), int(batch.get("undone", 0)))
+            print(f"{format_local_time(batch.get('timestamp'))}  {batch.get('batch_id')}  "
+                  f"{batch.get('count')} file(s)  [{status}]")
             if category_text:
                 print(f"  {category_text}")
+        return 0
+
+    if args.command == "stats":
+        insights = summarize(organizer.records())
+        if args.json:
+            print(json.dumps({
+                "files_moved": insights.files_moved,
+                "files_undone": insights.files_undone,
+                "files_kept": insights.files_kept,
+                "batches": insights.batches,
+                "by_category": dict(insights.by_category.most_common()),
+                "by_classifier": dict(insights.by_classifier.most_common()),
+                "by_month": dict(insights.by_month),
+                "top_folders": dict(insights.top_folders),
+            }, indent=2))
+            return 0
+        print(f"Files organized: {insights.files_kept}  (moved {insights.files_moved}, "
+              f"undone {insights.files_undone}) in {insights.batches} batch(es)")
+        for title, counter in (("By category", insights.by_category), ("Recognized by", insights.by_classifier)):
+            if counter:
+                print(f"\n{title}:")
+                for name, count in counter.most_common():
+                    print(f"  {count:>5}  {name}")
         return 0
 
     if args.command == "scan":
@@ -266,6 +300,12 @@ def main(argv: list[str] | None = None) -> int:
                     _print_stats(files, results)
             _notify_moves(results, settings)
             moved = sum(1 for item in results if item.note != "duplicate skipped")
+            for failed, reason in organizer.last_failures:
+                print(f"WARNING: could not move {failed.source}: {reason}", file=sys.stderr)
+            if args.cleanup_empty and recursive:
+                removed = sum(organizer.remove_empty_folders(folder) for folder in folders)
+                if removed and not args.json:
+                    print(f"Removed {removed} empty folder(s).")
             if not args.json:
                 print(f"\nApplied batch {batch_id}: {moved} file(s) moved. Run 'undo' to restore it.")
         else:
@@ -297,17 +337,7 @@ def main(argv: list[str] | None = None) -> int:
                 only_ext=only_ext,
                 limit=None,
             )
-            fresh_paths: list[Path] = []
-            for path in files:
-                try:
-                    signature = (path.stat().st_size, path.stat().st_mtime_ns)
-                except OSError:
-                    continue
-                key = str(path)
-                if seen.get(key) != signature:
-                    seen[key] = signature
-                    fresh_paths.append(path)
-            fresh = _filter_moves(organizer.plan(fresh_paths), args.category)
+            fresh = _filter_moves(organizer.plan(fresh_files(files, seen)), args.category)
             if fresh:
                 if args.apply:
                     _, results = organizer.apply(fresh)

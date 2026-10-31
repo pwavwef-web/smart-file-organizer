@@ -1,20 +1,39 @@
 from __future__ import annotations
 
+import csv
 import os
 import queue
 import threading
+import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import notifier
+from . import __version__, config_store, notifier, winshell
 from .config import Settings, load_settings
+from .formatting import (
+    AGE_UNITS,
+    LARGE_FILE_BYTES,
+    age_to_seconds,
+    batch_status,
+    confirm_text,
+    format_local_time,
+    format_mtime,
+    format_size,
+    relative_time,
+)
+from .insights import summarize
 from .models import PlannedMove
-from .organizer import Organizer
+from .organizer import Organizer, ScanCancelled
+from .ui_dialogs import BatchDialog, CategoryDialog, RuleDialog, ShortcutsDialog
+from .ui_state import load_state, save_state, state_path
+from .ui_theme import FONT, SYMBOL_FONT, apply_styles, palette
+from .ui_widgets import Painter, ScrollableFrame, Toast, Tooltip, draw_columns, draw_folder, draw_hbars
+from .watcher import AutoTidy, TidyRound
 
 
 @dataclass(frozen=True)
@@ -25,6 +44,9 @@ class PreviewResult:
     skipped_in_place: int
     duplicates: int
     gemini_error: str | None
+    meta: dict[Path, tuple[int | None, float | None]] = field(default_factory=dict)
+    folders: tuple[Path, ...] = ()
+    recursive: bool = False
 
 
 @dataclass(frozen=True)
@@ -32,6 +54,37 @@ class ApplyResult:
     settings: Settings
     batch_id: str
     moves: list[PlannedMove]
+    failures: list[tuple[PlannedMove, str]] = field(default_factory=list)
+    cleaned: int = 0
+
+
+PAGES: tuple[tuple[str, str, str], ...] = (
+    ("plan", "Sort plan", "▤"),
+    ("activity", "Activity", "↻"),
+    ("insights", "Insights", "▥"),
+    ("rules", "Rules", "⚑"),
+    ("settings", "Settings", "⚙"),
+    ("about", "About", "ⓘ"),
+)
+ALL_CATEGORIES = "All categories"
+VIEW_ALL = "All rows"
+VIEW_PENDING = "Still to organize"
+VIEW_LOW = "Needs a look (low confidence)"
+VIEW_DUPLICATES = "Duplicates"
+VIEW_LARGE = "Large files (100 MB+)"
+VIEWS = (VIEW_ALL, VIEW_PENDING, VIEW_LOW, VIEW_DUPLICATES, VIEW_LARGE)
+LOW_CONFIDENCE = 0.6
+HIGH_CONFIDENCE = 0.8
+DUPLICATE_CHOICES = {
+    "separate": "Keep both — park the copy in Duplicates",
+    "skip": "Leave the copy where it is",
+    "version": "Keep both side by side, numbered",
+}
+PLAN_COLUMNS = (
+    ("file", "File", 210), ("size", "Size", 74), ("modified", "Modified", 128), ("category", "Category", 112),
+    ("destination", "Goes to", 260), ("action", "Action", 92), ("confidence", "Confidence", 86),
+    ("classifier", "Recognized by", 112), ("reason", "Why", 260), ("note", "Note", 150),
+)
 
 
 def parse_extensions(value: str) -> set[str]:
@@ -70,19 +123,93 @@ def category_summary(moves: Iterable[PlannedMove]) -> str:
     return ", ".join(f"{name}: {count}" for name, count in counts.most_common(4))
 
 
+def matches_filters(move: PlannedMove, *, query: str = "", category: str = ALL_CATEGORIES, view: str = VIEW_ALL,
+                    size: int | None = None, state: str = "pending") -> bool:
+    """Whether a plan row should be visible under the search box and filters."""
+    if category not in ("", ALL_CATEGORIES) and move.classification.category != category:
+        return False
+    if view == VIEW_PENDING and state != "pending":
+        return False
+    if view == VIEW_LOW and move.classification.confidence >= LOW_CONFIDENCE:
+        return False
+    if view == VIEW_DUPLICATES and "duplicate" not in move.note:
+        return False
+    if view == VIEW_LARGE and (size or 0) < LARGE_FILE_BYTES:
+        return False
+    terms = query.casefold().split()
+    if terms:
+        haystack = " ".join((move.source.name, move.classification.category, str(move.destination),
+                             move.classification.reason, move.classification.source, move.note)).casefold()
+        return all(term in haystack for term in terms)
+    return True
+
+
+def split_list(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def shorten_path(value: str, limit: int = 84) -> str:
+    """Middle-ellipsize a long path so both the drive and the file stay visible."""
+    if len(value) <= limit:
+        return value
+    keep = (limit - 1) // 2
+    return f"{value[:keep]}…{value[-(limit - 1 - keep):]}"
+
+
 class SmartSorterApp:
-    def __init__(self, root: tk.Tk, config_path: Path) -> None:
+    def __init__(self, root: tk.Tk, config_path: Path, *, handoff_dir: Path | None = None,
+                 start_folder: str | None = None, background: bool = False) -> None:
         self.root = root
         self.root.title("Smart File Organizer")
-        self.root.minsize(980, 640)
-
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_SAVE_YOURSELF", lambda: self._save_ui_state())  # Windows sign-out
         self.config_path = config_path
+        self.state_file = state_path(Path(config_path).expanduser().resolve())
+        self.ui_state = load_state(self.state_file)
+        self.colors = palette(self.ui_state.theme)
+        self.paint = Painter(self.colors)
+        self.scale = max(1.0, self.root.winfo_fpixels("1i") / 96)
+        self.style = ttk.Style(self.root)
+        apply_styles(self.style, self.colors, self.scale)
+        self.root.configure(background=self.colors["bg"])
+        self._place_window()
+
+        self.handoff_dir = handoff_dir
         self.settings: Settings | None = None
         self.moves_by_iid: dict[str, PlannedMove] = {}
+        self.row_state: dict[str, str] = {}
+        self.row_error: dict[str, str] = {}
+        self.row_order: list[str] = []
+        self.meta: dict[Path, tuple[int | None, float | None]] = {}
         self.preview_moves: list[PlannedMove] = []
+        self.preview_settings: Settings | None = None
+        self.preview_folders: tuple[Path, ...] = ()
+        self.preview_recursive = False
+        self.history_rows: dict[str, dict[str, Any]] = {}
+        self.history_data: list[dict[str, Any]] = []
+        self.busy = False
+        self.input_widgets: list[tk.Misc] = []
         self.worker: threading.Thread | None = None
         self.queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.success_handler: Callable[[object], None] | None = None
+        self.cancel_event = threading.Event()
+        self.fs_lock = threading.Lock()
+        self.auto_tidy: AutoTidy | None = None
+        self.auto_queue: queue.Queue[TidyRound] = queue.Queue()
+        self.last_auto_round = ""
+        self.current_page = "plan"
+        self.insights_dirty = True
+        self.loading_form = False
+        self.settings_dirty = False
+        self.tick_count = 0
+        self.tick_id: str | None = None
+        self.search_job: str | None = None
+        self.nav_items: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
+        self.pages: dict[str, ttk.Frame] = {}
+        self.chart_canvases: list[tuple[tk.Canvas, Callable[[tk.Canvas], None]]] = []
+        self.inbox_items: list[str] = []
+        self.rules_raw: list[dict[str, Any]] = []
+        self.explained: PlannedMove | None = None
 
         self.config_var = tk.StringVar(value=str(config_path))
         self.folder_var = tk.StringVar()
@@ -90,160 +217,984 @@ class SmartSorterApp:
         self.categories_var = tk.StringVar()
         self.limit_var = tk.StringVar()
         self.min_age_var = tk.StringVar(value="0")
+        self.min_age_unit_var = tk.StringVar(value=self.ui_state.age_unit if self.ui_state.age_unit in AGE_UNITS else "seconds")
         self.recursive_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="Loading config...")
-        self.summary_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="Loading settings…")
+        self.summary_var = tk.StringVar(value="Your next little fresh start begins here.")
         self.gemini_var = tk.StringVar(value="")
+        self.last_scan_var = tk.StringVar(value="")
+        self.file_count_var = tk.StringVar(value="0")
+        self.category_count_var = tk.StringVar(value="0")
+        self.selected_count_var = tk.StringVar(value="0")
+        self.selected_size_var = tk.StringVar(value="0 B")
+        self.search_var = tk.StringVar()
+        self.category_filter_var = tk.StringVar(value=ALL_CATEGORIES)
+        self.view_filter_var = tk.StringVar(value=VIEW_ALL)
+        self.history_search_var = tk.StringVar()
+        self.auto_pill_var = tk.StringVar(value="○  Auto-tidy is off")
+        self.theme_var = tk.StringVar(value=self.ui_state.theme)
+        self.auto_tidy_var = tk.BooleanVar(value=False)
+        self.startup_var = tk.BooleanVar(value=winshell.startup_enabled())
+        self.details_var = tk.BooleanVar(value=self.ui_state.show_details)
+        self.filters_open = False
+        self.sort_column = self.ui_state.sort_column
+        self.sort_descending = self.ui_state.sort_descending
 
-        self._build_styles()
         self._build_layout()
+        self._apply_tree_tags()
+        self._load_config_from_entry(show_errors=True, reset_controls=True)
+        for variable in (self.config_var, self.folder_var, self.extensions_var, self.categories_var,
+                         self.limit_var, self.min_age_var, self.min_age_unit_var, self.recursive_var):
+            variable.trace_add("write", self._invalidate_preview)
+        for variable in (self.extensions_var, self.categories_var, self.limit_var, self.min_age_var):
+            variable.trace_add("write", lambda *args: self._update_filter_badge())
+        self.search_var.trace_add("write", lambda *args: self._schedule_render())
+        self.category_filter_var.trace_add("write", lambda *args: self._render_plan())
+        self.view_filter_var.trace_add("write", lambda *args: self._render_plan())
+        self.history_search_var.trace_add("write", lambda *args: self._render_history())
+        self._bind_shortcuts()
+        page = self.ui_state.page if self.ui_state.page in dict((key, 0) for key, _, _ in PAGES) else "plan"
+        self._show_page(page)
+        if self.ui_state.auto_tidy and self.settings is not None:
+            self._set_auto_tidy(True, confirm=False)
+        self.tick_id = self.root.after(500, self._tick)
+        self.root.bind("<Destroy>", lambda event: self._cancel_timers() if event.widget is self.root else None, add="+")
+        if start_folder:
+            self.root.after(250, lambda: self.open_folder_request(start_folder))
+        if background:
+            self.root.after(50, self.root.iconify)
+
+    # ------------------------------------------------------------------ window
+    def px(self, value: float) -> int:
+        """Design pixels to screen pixels (the app is DPI aware for crisp text)."""
+        return int(round(value * self.scale))
+
+    def _work_area(self) -> tuple[int, int, int, int]:
+        """The usable screen rectangle (left, top, width, height), taskbar excluded."""
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                rect = wintypes.RECT()
+                if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
+                    return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+            except (AttributeError, OSError):
+                pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight() - self.px(48)
+
+    def _place_window(self) -> None:
+        area_left, area_top, area_width, area_height = self._work_area()
+        chrome = self.px(40)  # title bar and borders sit outside the geometry we set
+        width = min(self.px(1240), area_width - self.px(24))
+        height = min(self.px(820), area_height - chrome - self.px(8))
+        self.root.minsize(min(self.px(980), width), min(self.px(600), height))
+        geometry = f"{width}x{height}+{area_left + self.px(12)}+{area_top + self.px(4)}"
+        saved = self.ui_state.geometry
+        try:
+            size, x, y = saved.replace("-", "+-").split("+")[:3] if saved else ("", "", "")
+            saved_width, saved_height = (int(part) for part in size.split("x"))
+            left, top = int(x), int(y)
+            if (self.px(360) <= saved_width <= area_width and self.px(300) <= saved_height <= area_height - chrome
+                    and area_left - self.px(20) <= left < area_left + area_width - self.px(120)
+                    and area_top <= top < area_top + area_height - self.px(120)):
+                geometry = f"{saved_width}x{saved_height}+{left}+{top}"
+        except ValueError:
+            pass
+        self.root.geometry(geometry)
+        if self.ui_state.zoomed:
+            try:
+                self.root.state("zoomed")
+            except tk.TclError:
+                pass
+
+    def _save_ui_state(self) -> None:
+        try:
+            zoomed = self.root.state() == "zoomed"
+            if not zoomed and self.root.state() == "normal":
+                self.ui_state.geometry = self.root.geometry()
+            self.ui_state.zoomed = zoomed
+        except tk.TclError:
+            pass
+        self.ui_state.page = self.current_page
+        self.ui_state.theme = self.theme_var.get()
+        self.ui_state.age_unit = self.min_age_unit_var.get()
+        self.ui_state.show_details = bool(self.details_var.get())
+        self.ui_state.sort_column = self.sort_column
+        self.ui_state.sort_descending = self.sort_descending
+        self.ui_state.auto_tidy = self.auto_tidy is not None and self.auto_tidy.running
+        save_state(self.state_file, self.ui_state)
+
+    def _label(self, parent: tk.Misc, *, bg: str = "card", fg: str = "ink", **options: Any) -> tk.Label:
+        options.setdefault("font", (FONT, 10))
+        return self.paint(tk.Label(parent, **options), background=bg, foreground=fg)
+
+    def _tip(self, widget: tk.Misc, text: str | Callable[[], str]) -> None:
+        Tooltip(widget, text, lambda: self.colors)
+
+    def _card(self, parent: tk.Misc, padding: int | tuple[int, ...] = 14) -> ttk.Frame:
+        return ttk.Frame(parent, style="Card.TFrame", padding=padding)
+
+    def _page_header(self, page: ttk.Frame, title: str, subtitle: str) -> ttk.Frame:
+        header = ttk.Frame(page)
+        header.grid(row=0, column=0, sticky="ew")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text=title, style="Header.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(header, text=subtitle, style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
+        return header
+
+    # ------------------------------------------------------------------ layout
+    def _build_layout(self) -> None:
+        self.root.columnconfigure(1, weight=1)
+        self.root.rowconfigure(0, weight=1)
+        self._build_sidebar()
+        self.content = ttk.Frame(self.root)
+        self.content.grid(row=0, column=1, sticky="nsew")
+        self.content.columnconfigure(0, weight=1)
+        self.content.rowconfigure(0, weight=1)
+        holder = ttk.Frame(self.content)
+        holder.grid(row=0, column=0, sticky="nsew")
+        holder.columnconfigure(0, weight=1)
+        holder.rowconfigure(0, weight=1)
+        for key, _, _ in PAGES:
+            page = ttk.Frame(holder, padding=(self.px(20), self.px(12), self.px(20), self.px(4)))
+            page.grid(row=0, column=0, sticky="nsew")
+            page.columnconfigure(0, weight=1)
+            self.pages[key] = page
+        self._build_plan_page(self.pages["plan"])
+        self._build_activity_page(self.pages["activity"])
+        self._build_insights_page(self.pages["insights"])
+        self._build_rules_page(self.pages["rules"])
+        self._build_settings_page(self.pages["settings"])
+        self._build_about_page(self.pages["about"])
+        self._build_footer()
+        self.toast = Toast(self.content, self.paint, self.scale)
+
+    def _build_sidebar(self) -> None:
+        px = self.px
+        sidebar = self.paint(tk.Frame(self.root, width=px(200)), background="sidebar")
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.pack_propagate(False)
+        self.sidebar = sidebar
+        brand = self.paint(tk.Frame(sidebar), background="sidebar")
+        brand.pack(anchor="w", padx=px(16), pady=(px(20), 0))
+        self._label(brand, text="✦", font=(SYMBOL_FONT, 15), bg="sidebar", fg="spark").pack(side="left", padx=(0, px(6)))
+        self._label(brand, text="tidy days", font=(FONT, 17, "bold"), bg="sidebar", fg="sidebar_ink").pack(side="left")
+        self._label(sidebar, text=f"SMART FILE ORGANIZER · v{__version__}", font=(FONT, 7, "bold"),
+                    bg="sidebar", fg="sidebar_muted").pack(anchor="w", padx=px(20), pady=(0, px(14)))
+        for index, (key, title, glyph) in enumerate(PAGES, start=1):
+            row = tk.Frame(sidebar, cursor="hand2")
+            row.pack(fill="x", padx=px(10), pady=px(1))
+            icon = tk.Label(row, text=glyph, font=(SYMBOL_FONT, 12), width=2, cursor="hand2")
+            icon.pack(side="left", padx=(px(8), px(4)), pady=px(5))
+            text = tk.Label(row, text=title, font=(FONT, 11), anchor="w", cursor="hand2")
+            text.pack(side="left", fill="x", expand=True)
+            for widget in (row, icon, text):
+                widget.bind("<Button-1>", lambda event, page=key: self._show_page(page))
+                widget.bind("<Enter>", lambda event, page=key: self._hover_nav(page, True))
+                widget.bind("<Leave>", lambda event, page=key: self._hover_nav(page, False))
+            self._tip(row, f"Ctrl+{index}")
+            self.nav_items[key] = (row, icon, text)
+
+        pill = self._label(sidebar, textvariable=self.auto_pill_var, font=(FONT, 9, "bold"), bg="card",
+                           fg="sidebar_ink", padx=px(10), pady=px(6), cursor="hand2", anchor="w")
+        pill.pack(fill="x", padx=px(14), pady=(px(14), 0))
+        pill.bind("<Button-1>", lambda event: self._set_auto_tidy(not (self.auto_tidy and self.auto_tidy.running)))
+        self._tip(pill, "Click to switch auto-tidy on or off. While on, new files in your inbox folders are "
+                        "sorted automatically every few seconds.")
+        self.auto_pill = pill
+        self.auto_detail = self._label(sidebar, text="", font=(FONT, 8), bg="sidebar", fg="sidebar_muted",
+                                       wraplength=px(165), justify="left")
+        self.auto_detail.pack(anchor="w", padx=px(18), pady=(px(3), 0))
+
+        bottom = self.paint(tk.Frame(sidebar), background="sidebar")
+        bottom.pack(side="bottom", fill="x", padx=px(14), pady=(px(6), px(14)))
+        self.theme_button = ttk.Button(bottom, command=self.toggle_theme)
+        self.theme_button.pack(fill="x", pady=(0, px(6)))
+        self._tip(self.theme_button, "Ctrl+T")
+        ttk.Button(bottom, text="Close app", command=self.close).pack(fill="x")
+        self.folder_art = self.paint(tk.Canvas(sidebar, width=px(118), height=px(116), highlightthickness=0),
+                                     background="sidebar")
+        self.folder_art.pack(side="bottom", pady=(0, px(4)))
+        self._refresh_theme_button()
+        self._draw_art()
+
+    def _hover_nav(self, page: str, inside: bool) -> None:
+        if page == self.current_page:
+            return
+        color = self.colors["nav_hover"] if inside else self.colors["sidebar"]
+        for widget in self.nav_items[page]:
+            widget.configure(background=color)
+
+    def _highlight_nav(self) -> None:
+        for key, widgets in self.nav_items.items():
+            active = key == self.current_page
+            background = self.colors["nav_active"] if active else self.colors["sidebar"]
+            for widget in widgets:
+                widget.configure(background=background)
+            widgets[1].configure(foreground=self.colors["accent"] if active else self.colors["sidebar_muted"])
+            widgets[2].configure(foreground=self.colors["sidebar_ink"],
+                                 font=(FONT, 11, "bold") if active else (FONT, 11))
+
+    def _draw_art(self) -> None:
+        draw_folder(self.folder_art, self.colors, scale=0.68 * self.scale)
+
+    def _build_footer(self) -> None:
+        px = self.px
+        footer = ttk.Frame(self.content, padding=(px(20), px(2), px(20), px(10)))
+        footer.grid(row=1, column=0, sticky="ew")
+        footer.columnconfigure(1, weight=1)
+        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel").grid(row=0, column=0, sticky="w")
+        meta = ttk.Frame(footer)
+        meta.grid(row=0, column=1, sticky="e", padx=(px(12), 0))
+        ttk.Label(meta, textvariable=self.last_scan_var, style="Muted.TLabel", font=(FONT, 8)).pack(anchor="e")
+        ttk.Label(meta, textvariable=self.gemini_var, style="Muted.TLabel", font=(FONT, 8)).pack(anchor="e")
+        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=px(150))
+        self.progress.grid(row=0, column=2, padx=(px(12), 0))
+        self.progress.grid_remove()
+        self.cancel_button = ttk.Button(footer, text="Cancel", style="Small.TButton", command=self.cancel_task)
+        self.cancel_button.grid(row=0, column=3, padx=(px(8), 0))
+        self.cancel_button.grid_remove()
+        self._tip(self.cancel_button, "Stop the scan (Esc)")
+
+    # ------------------------------------------------------------- plan page
+    def _build_plan_page(self, page: ttk.Frame) -> None:
+        px = self.px
+        page.rowconfigure(4, weight=1)
+        header = self._page_header(page, "Make space for good things.",
+                                   "Preview first, organize what you like, undo anything.")
+        hint = ttk.Label(header, text="F1  shortcuts", style="Muted.TLabel", font=(FONT, 8), cursor="hand2")
+        hint.grid(row=0, column=1, sticky="ne")
+        hint.bind("<Button-1>", lambda event: self.show_shortcuts())
+
+        self.welcome = self.paint(tk.Frame(page, padx=px(14), pady=px(6)), background="stat4")
+        self.welcome.grid(row=1, column=0, sticky="ew", pady=(px(8), 0))
+        self.welcome.columnconfigure(0, weight=1)
+        welcome_text = self._label(
+            self.welcome, bg="stat4", fg="stat_ink", justify="left", anchor="w", font=(FONT, 9),
+            text="Welcome!  1 · Pick a folder (or leave it blank for all your inboxes) and press Preview.   "
+                 "2 · Check where each file would go — right-click a row to change it.   "
+                 "3 · Organize. Every batch can be undone from Activity.")
+        welcome_text.grid(row=0, column=0, sticky="ew")
+        self.welcome.bind("<Configure>", lambda event: welcome_text.configure(
+            wraplength=max(px(200), event.width - px(160))))
+        ttk.Button(self.welcome, text="Got it", style="Small.TButton", command=self._dismiss_welcome).grid(
+            row=0, column=1, padx=(px(10), 0))
+        if self.ui_state.welcomed:
+            self.welcome.grid_remove()
+
+        stats = ttk.Frame(page)
+        stats.grid(row=2, column=0, sticky="ew", pady=px(8))
+        for index, (title, variable, color, tip) in enumerate((
+                ("FILES IN PLAN", self.file_count_var, "stat1", "Files the preview found something to do with"),
+                ("CATEGORIES", self.category_count_var, "stat2", "Different kinds of files in the plan"),
+                ("SELECTED", self.selected_count_var, "stat3", "Rows that Organize will move"),
+                ("SIZE SELECTED", self.selected_size_var, "stat4", "Total size of the selected files"))):
+            stats.columnconfigure(index, weight=1, uniform="stat")
+            card = self.paint(tk.Frame(stats, padx=px(12), pady=px(1)), background=color)
+            card.grid(row=0, column=index, sticky="ew", padx=(0 if index == 0 else px(10), 0))
+            self._label(card, text=title, bg=color, fg="stat_label", font=(FONT, 8, "bold")).pack(side="left")
+            self._label(card, textvariable=variable, bg=color, fg="stat_ink", font=(FONT, 16, "bold")).pack(
+                side="right", padx=(px(8), 0))
+            self._tip(card, tip)
+
+        source = self._card(page, padding=(px(14), px(8)))
+        source.grid(row=3, column=0, sticky="ew", pady=(0, px(8)))
+        source.columnconfigure(0, weight=1)
+        ttk.Label(source, text="01   Choose a corner to tidy", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.chips = ttk.Frame(source, style="Card.TFrame")
+        self.chips.grid(row=0, column=1, columnspan=4, sticky="e")
+
+        self.folder_box = ttk.Combobox(source, textvariable=self.folder_var, values=(), state="normal")
+        self.folder_box.grid(row=1, column=0, sticky="ew", pady=(px(6), 0))
+        self._tip(self.folder_box, "Leave blank to preview all your inbox folders at once")
+        recursive = ttk.Checkbutton(source, text="Include subfolders", variable=self.recursive_var)
+        recursive.grid(row=1, column=1, padx=(px(10), 0), pady=(px(6), 0))
+        self._tip(recursive, "Also look inside folders within the chosen folder")
+        self.filters_button = ttk.Button(source, text="Filters ▸", command=self._toggle_filters)
+        self.filters_button.grid(row=1, column=2, padx=(px(8), 0), pady=(px(6), 0))
+        self._tip(self.filters_button, "Limit the preview by file type, category, count or age")
+        browse = ttk.Button(source, text="Choose folder…", command=self._choose_folder)
+        browse.grid(row=1, column=3, padx=(px(8), 0), pady=(px(6), 0))
+        self._tip(browse, "Ctrl+O")
+        self.preview_button = ttk.Button(source, text="Preview files  →", style="Primary.TButton", command=self.preview)
+        self.preview_button.grid(row=1, column=4, padx=(px(8), 0), pady=(px(6), 0))
+        self._tip(self.preview_button, "See where everything would go. Nothing moves yet. (F5)")
+        self.input_widgets.extend((self.folder_box, browse, recursive))
+
+        self.filters = ttk.Frame(source, style="Card.TFrame")
+        self.filters.grid(row=2, column=0, columnspan=5, sticky="ew", pady=(px(8), 0))
+        fields = (("Only types", self.extensions_var, 14, "Comma separated, e.g. pdf, jpg, docx"),
+                  ("Categories", self.categories_var, 14, "Only plan these categories, e.g. PDFs, Images"),
+                  ("Max files", self.limit_var, 6, "Stop after this many files — handy for a quick test"),
+                  ("Older than", self.min_age_var, 5, "Skip files changed more recently than this"))
+        for index, (label, variable, width, tip) in enumerate(fields):
+            ttk.Label(self.filters, text=label, style="CardMuted.TLabel").grid(
+                row=0, column=index * 2, sticky="w", padx=(0 if index == 0 else px(12), px(6)))
+            entry = ttk.Entry(self.filters, textvariable=variable, width=width)
+            entry.grid(row=0, column=index * 2 + 1, sticky="w")
+            self._tip(entry, tip)
+            self.input_widgets.append(entry)
+        unit = ttk.Combobox(self.filters, textvariable=self.min_age_unit_var, values=tuple(AGE_UNITS),
+                            state="readonly", width=8)
+        unit.grid(row=0, column=8, sticky="w", padx=(px(4), 0))
+        self.input_widgets.append(unit)
+        reset = ttk.Label(self.filters, text="Reset", style="Link.TLabel", cursor="hand2")
+        reset.grid(row=0, column=9, sticky="w", padx=(px(12), 0))
+        reset.bind("<Button-1>", lambda event: self._reset_filters())
+        self.filters.grid_remove()
+
+        plan = self._card(page, padding=px(12))
+        plan.grid(row=4, column=0, sticky="nsew")
+        plan.columnconfigure(0, weight=1)
+        plan.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(plan, style="Card.TFrame")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, px(8)))
+        toolbar.columnconfigure(1, weight=1)
+        ttk.Label(toolbar, text="02   Your plan", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(toolbar, text="Search", style="CardMuted.TLabel").grid(row=0, column=2, padx=(0, px(6)))
+        self.search_entry = ttk.Entry(toolbar, textvariable=self.search_var, width=16)
+        self.search_entry.grid(row=0, column=3)
+        self._tip(self.search_entry, "Filter rows by name, category, folder or reason (Ctrl+F, Esc clears)")
+        self.category_filter = ttk.Combobox(toolbar, textvariable=self.category_filter_var, values=(ALL_CATEGORIES,),
+                                            state="readonly", width=13)
+        self.category_filter.grid(row=0, column=4, padx=(px(6), 0))
+        self._tip(self.category_filter, "Show one category")
+        self.view_filter = ttk.Combobox(toolbar, textvariable=self.view_filter_var, values=VIEWS, state="readonly", width=19)
+        self.view_filter.grid(row=0, column=5, padx=(px(6), 0))
+        self._tip(self.view_filter, "Show only rows that need a look, duplicates, large files…")
+        select = ttk.Menubutton(toolbar, text="Select")
+        select.grid(row=0, column=6, padx=(px(6), 0))
+        self.select_menu = tk.Menu(select, tearoff=False)
+        select["menu"] = self.select_menu
+        self._fill_select_menu()
+        export = ttk.Button(toolbar, text="Export", command=self.export_plan)
+        export.grid(row=0, column=7, padx=(px(6), 0))
+        self._tip(export, "Save the plan as a CSV spreadsheet (Ctrl+E)")
+
+        table = ttk.Frame(plan, style="Card.TFrame")
+        table.grid(row=1, column=0, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        columns = tuple(key for key, _, _ in PLAN_COLUMNS)
+        self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="extended", height=3)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        for key, title_text, width in PLAN_COLUMNS:
+            self.tree.heading(key, text=title_text, command=lambda column=key: self._sort_by(column))
+            self.tree.column(key, width=px(width), minwidth=px(50), stretch=False,
+                             anchor="e" if key in ("size", "confidence") else "w")
+        self._refresh_headings()
+        self.tree.bind("<<TreeviewSelect>>", lambda event: self._update_selection())
+        self.tree.bind("<Double-1>", self._open_selected_destination)
+        self.tree.bind("<Button-3>", self._plan_menu)
+        self.tree.bind("<Delete>", lambda event: self.remove_selected_rows())
+        self.tree.bind("<Return>", lambda event: self._open_selected_destination())
+        yscroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
+        xscroll.grid(row=1, column=0, sticky="ew")
+        self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        self.empty_label = self._label(
+            table, font=(FONT, 11), fg="faint", justify="center",
+            text="A fresh start is a click away.\nPreview a folder to see where everything belongs.")
+        self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
+
+        self.details = ttk.Frame(plan, style="Card.TFrame")
+        self.details.grid(row=2, column=0, sticky="ew", pady=(px(6), 0))
+        self.details.columnconfigure(1, weight=1)
+        self.detail_title = self._label(self.details, text="", font=(FONT, 9, "bold"), anchor="w")
+        self.detail_title.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.detail_values: dict[str, tk.Label] = {}
+        for index, key in enumerate(("Path", "Why"), start=1):
+            self._label(self.details, text=key, fg="muted", font=(FONT, 8, "bold"), width=5, anchor="w").grid(
+                row=index, column=0, sticky="nw")
+            value = self._label(self.details, text="", fg="ink", font=(FONT, 8), anchor="w", justify="left")
+            value.grid(row=index, column=1, sticky="ew")
+            self.detail_values[key] = value
+        self.details.bind("<Configure>", lambda event: [label.configure(wraplength=max(px(200), event.width - px(60)))
+                                                        for label in self.detail_values.values()])
+        self.details.grid_remove()  # shown by _toggle_details once a plan exists
+
+        actions = ttk.Frame(plan, style="Card.TFrame")
+        actions.grid(row=3, column=0, sticky="ew", pady=(px(8), 0))
+        actions.columnconfigure(1, weight=1)
+        details_toggle = ttk.Checkbutton(actions, text="Details", variable=self.details_var,
+                                         command=self._toggle_details)
+        details_toggle.grid(row=0, column=0, sticky="w")
+        self._tip(details_toggle, "Show the full paths and reasoning for the selected row")
+        summary = ttk.Label(actions, textvariable=self.summary_var, style="CardMuted.TLabel")
+        summary.grid(row=0, column=1, sticky="w", padx=(px(10), 0))
+        self._tip(summary, "Review first. Every move can be undone.")
+        self.undo_button = ttk.Button(actions, text="Undo last batch", command=self.undo_last_batch)
+        self.undo_button.grid(row=0, column=2, padx=(px(8), px(8)))
+        self._tip(self.undo_button, "Put the most recent batch back where it came from (Ctrl+Z)")
+        self.apply_button = ttk.Button(actions, text="Organize selected", style="Mint.TButton",
+                                       command=self.apply_selected, state="disabled")
+        self.apply_button.grid(row=0, column=3)
+        self._tip(self.apply_button, "Move the selected rows to their new homes (Ctrl+Enter)")
+
+    def _fill_select_menu(self) -> None:
+        menu = self.select_menu
+        menu.delete(0, tk.END)
+        menu.configure(background=self.colors["card"], foreground=self.colors["ink"],
+                       activebackground=self.colors["selected"], activeforeground=self.colors["selected_ink"])
+        menu.add_command(label="All visible rows", accelerator="Ctrl+A", command=self._select_all)
+        menu.add_command(label="None", command=lambda: self.tree.selection_remove(self.tree.selection()))
+        menu.add_command(label="Invert selection", command=self._invert_selection)
+        menu.add_separator()
+        menu.add_command(label=f"High confidence only (≥ {HIGH_CONFIDENCE:.0%})", command=self._select_confident)
+        menu.add_command(label="Same category as the selected row", command=self._select_same_category)
+
+    def _toggle_filters(self) -> None:
+        self.filters_open = not self.filters_open
+        if self.filters_open:
+            self.filters.grid()
+        else:
+            self.filters.grid_remove()
+        self._update_filter_badge()
+
+    def _active_filter_count(self) -> int:
+        values = (self.extensions_var.get(), self.categories_var.get(), self.limit_var.get(),
+                  self.min_age_var.get().strip().lstrip("0"))
+        return sum(1 for value in values if value.strip())
+
+    def _update_filter_badge(self) -> None:
+        count = self._active_filter_count()
+        arrow = "▾" if self.filters_open else "▸"
+        self.filters_button.configure(text=f"Filters ({count}) {arrow}" if count else f"Filters {arrow}")
+
+    def _reset_filters(self) -> None:
+        for variable in (self.extensions_var, self.categories_var, self.limit_var):
+            variable.set("")
+        self.min_age_var.set("0")
+
+    def _toggle_details(self) -> None:
+        # The strip only earns its space once there is a plan to explain.
+        if self.details_var.get() and self.moves_by_iid:
+            self.details.grid()
+            self._show_details()
+        else:
+            self.details.grid_remove()
+
+    def _dismiss_welcome(self) -> None:
+        self.welcome.grid_remove()
+        self.ui_state.welcomed = True
+        save_state(self.state_file, self.ui_state)
+
+    def show_welcome(self) -> None:
+        self.welcome.grid()
+        self._show_page("plan")
+
+    def _refresh_chips(self) -> None:
+        for child in self.chips.winfo_children():
+            child.destroy()
+        self.input_widgets = [widget for widget in self.input_widgets if widget.winfo_exists()]
+        if self.settings is None:
+            return
+        ttk.Label(self.chips, text="Quick picks", style="CardSmall.TLabel").pack(side="left", padx=(0, self.px(6)))
+        picks: list[tuple[str, str]] = [("All inboxes", "")]
+        seen = set()
+        for folder in self.settings.inbox_folders:
+            picks.append((folder.name or str(folder), str(folder)))
+            seen.add(str(folder).casefold())
+        for recent in self.ui_state.recent_folders:
+            if recent.casefold() not in seen and len(picks) < 5:
+                picks.append((f"↺ {Path(recent).name or recent}", recent))
+                seen.add(recent.casefold())
+        for title, folder in picks[:5]:
+            chip = ttk.Button(self.chips, text=title, style="Small.TButton",
+                              command=lambda value=folder: self._quick_pick(value))
+            chip.pack(side="left", padx=(0, self.px(4)))
+            self._tip(chip, folder or "Preview every inbox folder from your settings")
+            self.input_widgets.append(chip)
+            if self.busy:
+                chip.configure(state="disabled")
+
+    def _quick_pick(self, folder: str) -> None:
+        if self.busy:
+            return
+        self.folder_var.set(folder)
+        self.preview()
+
+    def open_folder_request(self, folder: str) -> None:
+        """Preview a folder handed over from Explorer or a second launch."""
+        self._bring_to_front()
+        if self.busy or not folder:
+            return
+        self._show_page("plan")
+        self.folder_var.set(folder)
+        self.preview()
+
+    def _bring_to_front(self) -> None:
+        try:
+            self.root.deiconify()
+            if self.root.state() == "iconic":
+                self.root.state("normal")
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    # ----------------------------------------------------------- activity
+    def _build_activity_page(self, page: ttk.Frame) -> None:
+        page.rowconfigure(1, weight=1)
+        self._page_header(page, "Your little wins, all in one place",
+                          "Every batch is listed here — and any of them can be undone, not just the last.")
+        card = self._card(page)
+        card.grid(row=1, column=0, sticky="nsew", pady=(14, 0))
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(card, style="Card.TFrame")
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        toolbar.columnconfigure(2, weight=1)
+        ttk.Label(toolbar, text="Search", style="CardMuted.TLabel").grid(row=0, column=0, padx=(0, 6))
+        search = ttk.Entry(toolbar, textvariable=self.history_search_var, width=24)
+        search.grid(row=0, column=1, sticky="w")
+        self._tip(search, "Filter by category, date or status")
+        for column, (title, command, tip) in enumerate((
+                ("View files", self._view_batch, "See every file in the selected batch (or double-click)"),
+                ("Undo batch", self._undo_selected_batch, "Put the selected batch's files back"),
+                ("Export CSV", self.export_history, "Save every move as a spreadsheet"),
+                ("Refresh", self.refresh_history, "Reload the history log")), start=3):
+            button = ttk.Button(toolbar, text=title, command=command)
+            button.grid(row=0, column=column, padx=(8, 0))
+            self._tip(button, tip)
+        columns = ("time", "ago", "count", "status", "categories")
+        self.history = ttk.Treeview(card, columns=columns, show="headings", height=5, selectmode="browse")
+        for column, title, width, stretch in (("time", "When", 190, False), ("ago", "", 90, False),
+                                              ("count", "Files", 60, False), ("status", "Status", 150, False),
+                                              ("categories", "Categories", 420, True)):
+            self.history.heading(column, text=title)
+            self.history.column(column, width=self.px(width), minwidth=self.px(50), stretch=stretch,
+                                anchor="center" if column == "count" else "w")
+        self.history.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(card, orient="vertical", command=self.history.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
+        self.history.configure(yscrollcommand=scroll.set)
+        self.history.bind("<Double-1>", lambda event: self._view_batch())
+        self.history.bind("<Return>", lambda event: self._view_batch())
+        self.history_empty = self._label(card, text="Nothing organized yet.\nYour batches will show up here.",
+                                         fg="faint", font=(FONT, 11), justify="center")
+        self.history_note = ttk.Label(card, text="", style="CardSmall.TLabel")
+        self.history_note.grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+    # ----------------------------------------------------------- insights
+    def _build_insights_page(self, page: ttk.Frame) -> None:
+        page.rowconfigure(1, weight=1)
+        self._page_header(page, "How tidy are things?", "All-time numbers from your sorting history.")
+        scroller = ScrollableFrame(page, self.paint, style="TFrame")
+        scroller.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
+        self.paint(scroller.canvas, background="bg")
+        body = scroller.body
+        body.columnconfigure(0, weight=1, uniform="half")
+        body.columnconfigure(1, weight=1, uniform="half")
+        stats = ttk.Frame(body)
+        stats.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        self.insight_vars: dict[str, tk.StringVar] = {}
+        for index, (key, title, color) in enumerate((("kept", "FILES ORGANIZED", "stat1"), ("batches", "BATCHES", "stat2"),
+                                                     ("undone", "PUT BACK BY UNDO", "stat3"),
+                                                     ("top", "FAVOURITE CATEGORY", "stat4"))):
+            stats.columnconfigure(index, weight=1, uniform="istat")
+            variable = tk.StringVar(value="0")
+            self.insight_vars[key] = variable
+            card = self.paint(tk.Frame(stats, padx=14, pady=8), background=color)
+            card.grid(row=0, column=index, sticky="ew", padx=(0 if index == 0 else 10, 0))
+            self._label(card, text=title, bg=color, fg="stat_label", font=(FONT, 8, "bold")).pack(anchor="w")
+            self._label(card, textvariable=variable, bg=color, fg="stat_ink", font=(FONT, 18, "bold")).pack(anchor="w")
+        self.insight_since = ttk.Label(body, text="", style="Muted.TLabel", font=(FONT, 9))
+        self.insight_since.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        def chart_card(row: int, column: int, title: str, subtitle: str, height: int) -> tk.Canvas:
+            card = self._card(body)
+            card.grid(row=row, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 6 if column == 0 else 0),
+                      pady=(0, 12))
+            card.columnconfigure(0, weight=1)
+            ttk.Label(card, text=title, style="Section.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(card, text=subtitle, style="CardSmall.TLabel").grid(row=1, column=0, sticky="w", pady=(0, 8))
+            canvas = self.paint(tk.Canvas(card, height=self.px(height), highlightthickness=0), background="card")
+            canvas.grid(row=2, column=0, sticky="ew")
+            return canvas
+
+        self.category_chart = chart_card(2, 0, "Where things went", "Top categories, all time", 200)
+        self.month_chart = chart_card(2, 1, "Last six months", "Files organized per month", 200)
+        self.classifier_chart = chart_card(3, 0, "How files were recognized", "Rules, Gemini or file type", 110)
+        folders = self._card(body)
+        folders.grid(row=3, column=1, sticky="nsew", padx=(6, 0), pady=(0, 12))
+        folders.columnconfigure(0, weight=1)
+        ttk.Label(folders, text="Busiest folders", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(folders, text="Click one to open it", style="CardSmall.TLabel").grid(row=1, column=0, sticky="w", pady=(0, 8))
+        self.folder_list = ttk.Frame(folders, style="Card.TFrame")
+        self.folder_list.grid(row=2, column=0, sticky="ew")
+        for canvas in (self.category_chart, self.month_chart, self.classifier_chart):
+            canvas.bind("<Configure>", lambda event: self._schedule_chart_redraw())
+        self.chart_job: str | None = None
+        self.latest_insights = None
+
+    # ---------------------------------------------------------------- rules
+    def _build_rules_page(self, page: ttk.Frame) -> None:
+        page.rowconfigure(1, weight=1)
+        self._page_header(page, "Teach it your kind of tidy",
+                          "Rules run first and the highest priority wins. Everything else is sorted by type.")
+        card = self._card(page)
+        card.grid(row=1, column=0, sticky="nsew", pady=(14, 10))
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(card, style="Card.TFrame")
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
+        toolbar.columnconfigure(0, weight=1)
+        ttk.Label(toolbar, text="Your rules", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(toolbar, text="+ New rule", style="Primary.TButton", command=self.add_rule).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(toolbar, text="Edit", command=self.edit_rule).grid(row=0, column=2, padx=(8, 0))
+        ttk.Button(toolbar, text="Delete", command=self.delete_rule).grid(row=0, column=3, padx=(8, 0))
+        columns = ("priority", "name", "destination", "keywords", "types")
+        self.rules_tree = ttk.Treeview(card, columns=columns, show="headings", height=4, selectmode="browse")
+        for column, title, width, stretch in (("priority", "Priority", 70, False), ("name", "Name", 150, False),
+                                              ("destination", "Destination", 260, False),
+                                              ("keywords", "Keywords", 280, True), ("types", "Only types", 140, False)):
+            self.rules_tree.heading(column, text=title)
+            self.rules_tree.column(column, width=self.px(width), minwidth=self.px(50), stretch=stretch)
+        self.rules_tree.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(card, orient="vertical", command=self.rules_tree.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
+        self.rules_tree.configure(yscrollcommand=scroll.set)
+        self.rules_tree.bind("<Double-1>", lambda event: self.edit_rule())
+        self.rules_tree.bind("<Delete>", lambda event: self.delete_rule())
+
+        lower = ttk.Frame(page)
+        lower.grid(row=2, column=0, sticky="nsew")
+        lower.columnconfigure(0, weight=1, uniform="lower")
+        lower.columnconfigure(1, weight=1, uniform="lower")
+        tester = self._card(lower)
+        tester.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        tester.columnconfigure(0, weight=1)
+        top = ttk.Frame(tester, style="Card.TFrame")
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        ttk.Label(top, text="Try a file", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self.try_button = ttk.Button(top, text="Choose a file…", command=self.explain_file)
+        self.try_button.grid(row=0, column=1)
+        self.try_result = self._label(tester, justify="left", anchor="w", fg="muted", font=(FONT, 9),
+                                      wraplength=self.px(420),
+                                      text="See exactly where a file would go and why — nothing is moved.")
+        self.try_result.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        tester.bind("<Configure>", lambda event: self.try_result.configure(
+            wraplength=max(self.px(200), event.width - self.px(30))))
+        self.try_folder_button = ttk.Button(tester, text="Preview its folder", command=self._preview_explained_folder)
+        self.try_folder_button.grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.try_folder_button.grid_remove()
+
+        roots = self._card(lower)
+        roots.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        roots.columnconfigure(0, weight=1)
+        ttk.Label(roots, text="Where your files feel at home", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(roots, text="Roots you can use in rules · double-click to open", style="CardSmall.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(0, 6))
+        self.roots_tree = ttk.Treeview(roots, columns=("root", "path", "state"), show="headings", height=5)
+        for column, title, width, stretch in (("root", "Root", 90, False), ("path", "Folder", 260, True),
+                                              ("state", "", 80, False)):
+            self.roots_tree.heading(column, text=title)
+            self.roots_tree.column(column, width=self.px(width), minwidth=self.px(50), stretch=stretch)
+        self.roots_tree.grid(row=2, column=0, sticky="nsew")
+        self.roots_tree.bind("<Double-1>", self._open_root)
+
+    # ------------------------------------------------------------- settings
+    def _build_settings_page(self, page: ttk.Frame) -> None:
+        page.rowconfigure(1, weight=1)
+        self._page_header(page, "Make it your kind of tidy",
+                          "Changes to sorting are saved to your settings file. App preferences apply right away.")
+        scroller = ScrollableFrame(page, self.paint)
+        scroller.grid(row=1, column=0, sticky="nsew", pady=(14, 0))
+        body = scroller.body
+        body.configure(padding=(16, 12))
+        body.columnconfigure(1, weight=1)
+        self.s_vars: dict[str, tk.Variable] = {
+            "library": tk.StringVar(), "duplicate": tk.StringVar(), "confidence": tk.IntVar(value=0),
+            "review": tk.StringVar(), "recursive": tk.BooleanVar(), "hidden": tk.BooleanVar(),
+            "cleanup": tk.BooleanVar(), "min_age": tk.StringVar(), "interval": tk.StringVar(),
+            "ignored_ext": tk.StringVar(), "patterns": tk.StringVar(), "notify": tk.BooleanVar(),
+            "notify_max": tk.StringVar(), "gemini": tk.BooleanVar(), "model": tk.StringVar(),
+            "g_images": tk.BooleanVar(), "g_pdf": tk.BooleanVar(), "g_text": tk.BooleanVar(),
+            "g_subfolder": tk.BooleanVar(),
+        }
+        row = 0
+
+        def section(title: str, subtitle: str = "") -> None:
+            nonlocal row
+            if row:
+                ttk.Separator(body).grid(row=row, column=0, columnspan=3, sticky="ew", pady=14)
+                row += 1
+            ttk.Label(body, text=title, style="Section.TLabel").grid(row=row, column=0, columnspan=3, sticky="w")
+            row += 1
+            if subtitle:
+                ttk.Label(body, text=subtitle, style="CardSmall.TLabel").grid(row=row, column=0, columnspan=3, sticky="w",
+                                                                              pady=(0, 6))
+                row += 1
+
+        def labelled(label: str, widget: tk.Misc, hint: str = "", *, extra: tk.Misc | None = None) -> None:
+            nonlocal row
+            ttk.Label(body, text=label, style="Card.TLabel").grid(row=row, column=0, sticky="w", padx=(0, 14), pady=4)
+            widget.grid(row=row, column=1, sticky="ew" if not isinstance(widget, ttk.Checkbutton) else "w", pady=4)
+            if extra is not None:
+                extra.grid(row=row, column=2, sticky="w", padx=(8, 0))
+            if hint:
+                self._tip(widget, hint)
+            row += 1
+
+        def check(label: str, key: str, hint: str = "") -> None:
+            nonlocal row
+            box = ttk.Checkbutton(body, text=label, variable=self.s_vars[key])
+            box.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
+            if hint:
+                self._tip(box, hint)
+            row += 1
+
+        section("Inbox folders", "Where new files land. Previews and auto-tidy look here.")
+        inbox_frame = ttk.Frame(body, style="Card.TFrame")
+        inbox_frame.grid(row=row, column=0, columnspan=3, sticky="ew")
+        inbox_frame.columnconfigure(0, weight=1)
+        self.inbox_list = self.paint(tk.Listbox(inbox_frame, height=4, activestyle="none", borderwidth=0,
+                                                highlightthickness=1, font=(FONT, 10)),
+                                     background="field", foreground="ink", selectbackground="selected",
+                                     selectforeground="selected_ink", highlightbackground="border",
+                                     highlightcolor="accent")
+        self.inbox_list.grid(row=0, column=0, rowspan=2, sticky="ew")
+        ttk.Button(inbox_frame, text="Add folder…", command=self._add_inbox).grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        ttk.Button(inbox_frame, text="Remove", command=self._remove_inbox).grid(row=1, column=1, sticky="new", padx=(8, 0), pady=(6, 0))
+        row += 1
+
+        section("Sorting")
+        library = ttk.Entry(body, textvariable=self.s_vars["library"])
+        library_browse = ttk.Button(body, text="Browse…", command=self._choose_library)
+        labelled("Library folder", library, "The {Library} root: archives, installers and anything without a better home",
+                 extra=library_browse)
+        duplicate = ttk.Combobox(body, textvariable=self.s_vars["duplicate"], values=tuple(DUPLICATE_CHOICES.values()),
+                                 state="readonly")
+        labelled("When a file is a duplicate", duplicate, "What to do when an identical file already sits in the destination")
+        confidence_row = ttk.Frame(body, style="Card.TFrame")
+        confidence_row.columnconfigure(0, weight=1)
+        scale = ttk.Scale(confidence_row, from_=0, to=100, orient="horizontal",
+                          command=lambda value: self.s_vars["confidence"].set(int(float(value))))
+        scale.grid(row=0, column=0, sticky="ew")
+        self.confidence_scale = scale
+        self.confidence_label = ttk.Label(confidence_row, text="0%", style="Card.TLabel", width=5)
+        self.confidence_label.grid(row=0, column=1, padx=(8, 0))
+        self.s_vars["confidence"].trace_add("write", lambda *args: self.confidence_label.configure(
+            text=f"{self.s_vars['confidence'].get()}%"))
+        labelled("Send to Review below", confidence_row,
+                 "Files the sorter is less sure about than this go to the Review folder instead")
+        labelled("Review folder", ttk.Entry(body, textvariable=self.s_vars["review"]),
+                 "Destination template for low-confidence files, e.g. {Library}\\Review\\{category}")
+        check("Look inside subfolders by default", "recursive")
+        check("Include hidden files (names starting with a dot)", "hidden")
+        check("Remove empty folders left behind after organizing subfolders", "cleanup",
+              "Only folders inside the folder you scanned, and only when they are completely empty")
+
+        section("Timing", "Used by auto-tidy so half-downloaded files are left alone.")
+        labelled("Wait before sorting new files (seconds)", ttk.Entry(body, textvariable=self.s_vars["min_age"], width=8))
+        labelled("Auto-tidy checks every (seconds)", ttk.Entry(body, textvariable=self.s_vars["interval"], width=8))
+
+        section("Leave these alone", "Comma separated. Shortcuts and partial downloads are good candidates.")
+        labelled("File types to ignore", ttk.Entry(body, textvariable=self.s_vars["ignored_ext"]), "e.g. .lnk, .tmp, .part")
+        labelled("Name patterns to ignore", ttk.Entry(body, textvariable=self.s_vars["patterns"]), "Wildcards work: *.bak, ~*")
+
+        section("Notifications")
+        check("Show a Windows notification after files are moved", "notify")
+        labelled("Files listed per notification", ttk.Entry(body, textvariable=self.s_vars["notify_max"], width=8))
+
+        section("Gemini", "Optional AI help for recognizing what's inside files.")
+        self.gemini_key_label = ttk.Label(body, text="", style="CardSmall.TLabel")
+        self.gemini_key_label.grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        row += 1
+        check("Use Gemini to classify files", "gemini")
+        labelled("Model", ttk.Entry(body, textvariable=self.s_vars["model"]))
+        check("Send images to Gemini", "g_images")
+        check("Send PDF files to Gemini", "g_pdf")
+        check("Send extracted document text to Gemini", "g_text")
+        check("Let Gemini name a content subfolder (e.g. Screenshots\\2026\\Terminal)", "g_subfolder")
+
+        section("App", "These apply immediately.")
+        theme_row = ttk.Frame(body, style="Card.TFrame")
+        for value, label in (("light", "Light"), ("dark", "Dark")):
+            ttk.Radiobutton(theme_row, text=label, value=value, variable=self.theme_var,
+                            command=lambda: self.set_theme(self.theme_var.get())).pack(side="left", padx=(0, 12))
+        labelled("Theme", theme_row)
+        auto = ttk.Checkbutton(body, text="Auto-tidy: sort new files in my inbox folders automatically",
+                               variable=self.auto_tidy_var,
+                               command=lambda: self._set_auto_tidy(bool(self.auto_tidy_var.get())))
+        auto.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
+        row += 1
+        startup = ttk.Checkbutton(body, text="Open Smart File Organizer when I sign in to Windows (minimized)",
+                                  variable=self.startup_var, command=self._toggle_startup)
+        startup.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
+        self._tip(startup, "Pairs well with auto-tidy so new downloads are sorted all day")
+        row += 1
+
+        section("Settings file", "Advanced: switch to a different settings file or edit it by hand.")
+        config_row = ttk.Frame(body, style="Card.TFrame")
+        config_row.grid(row=row, column=0, columnspan=3, sticky="ew")
+        config_row.columnconfigure(0, weight=1)
+        entry = ttk.Entry(config_row, textvariable=self.config_var)
+        entry.grid(row=0, column=0, sticky="ew")
+        browse = ttk.Button(config_row, text="Browse…", command=self._choose_config)
+        browse.grid(row=0, column=1, padx=(8, 0))
+        reload = ttk.Button(config_row, text="Reload", command=self._reload_config)
+        reload.grid(row=0, column=2, padx=(8, 0))
+        ttk.Button(config_row, text="Open in editor", command=self._open_config).grid(row=0, column=3, padx=(8, 0))
+        self.input_widgets.extend((entry, browse, reload))
+        row += 1
+
+        bar = ttk.Frame(page)
+        bar.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        bar.columnconfigure(0, weight=1)
+        self.settings_dirty_label = ttk.Label(bar, text="", style="Muted.TLabel")
+        self.settings_dirty_label.grid(row=0, column=0, sticky="w")
+        self.revert_button = ttk.Button(bar, text="Revert", command=self._load_settings_form, state="disabled")
+        self.revert_button.grid(row=0, column=1, padx=(8, 8))
+        self.save_button = ttk.Button(bar, text="Save changes", style="Primary.TButton", command=self.save_settings,
+                                      state="disabled")
+        self.save_button.grid(row=0, column=2)
+        for variable in self.s_vars.values():
+            variable.trace_add("write", lambda *args: self._mark_settings_dirty())
+
+    # ---------------------------------------------------------------- about
+    def _build_about_page(self, page: ttk.Frame) -> None:
+        page.rowconfigure(2, weight=1)
+        self._page_header(page, "About Smart File Organizer", f"Version {__version__} · safe, explainable file sorting for Windows")
+        paths = self._card(page)
+        paths.grid(row=1, column=0, sticky="ew", pady=(14, 10))
+        paths.columnconfigure(1, weight=1)
+        ttk.Label(paths, text="Where things are kept", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self.about_paths: dict[str, ttk.Label] = {}
+        for index, key in enumerate(("Settings file", "History log", "App data folder", "Error log"), start=1):
+            ttk.Label(paths, text=key, style="CardMuted.TLabel").grid(row=index, column=0, sticky="w", padx=(0, 16), pady=3)
+            value = ttk.Label(paths, text="", style="Card.TLabel")
+            value.grid(row=index, column=1, sticky="w", pady=3)
+            self.about_paths[key] = value
+            ttk.Button(paths, text="Open", style="Small.TButton",
+                       command=lambda name=key: self._open_about_path(name)).grid(row=index, column=2, sticky="e")
+        health = self._card(page)
+        health.grid(row=2, column=0, sticky="nsew")
+        health.columnconfigure(0, weight=1)
+        top = ttk.Frame(health, style="Card.TFrame")
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        ttk.Label(top, text="Health check", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(top, text="Keyboard shortcuts", command=self.show_shortcuts).grid(row=0, column=1, padx=(8, 0))
+        ttk.Button(top, text="Show welcome tips", command=self.show_welcome).grid(row=0, column=2, padx=(8, 0))
+        ttk.Button(top, text="Run again", command=self._refresh_about).grid(row=0, column=3, padx=(8, 0))
+        self.health_frame = ttk.Frame(health, style="Card.TFrame")
+        self.health_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        ttk.Label(page, text="MIT licensed · Files never leave your PC unless you switch Gemini on.",
+                  style="Muted.TLabel", font=(FONT, 8)).grid(row=3, column=0, sticky="w", pady=(8, 0))
+
+    # ------------------------------------------------------------ navigation
+    def _show_page(self, page: str) -> None:
+        if page not in self.pages:
+            return
+        self.current_page = page
+        self.pages[page].tkraise()
+        self._highlight_nav()
+        if page == "insights" and self.insights_dirty:
+            self.refresh_insights()
+        elif page == "about":
+            self._refresh_about()
+        elif page == "activity":
+            self.history.focus_set()
+
+    def _bind_shortcuts(self) -> None:
+        root = self.root
+
+        def guarded(action: Callable[[], object]) -> Callable[[tk.Event], str]:
+            def handler(event: tk.Event) -> str:
+                action()
+                return "break"
+            return handler
+
+        root.bind("<F5>", guarded(lambda: self.preview() if not self.busy else None))
+        root.bind("<Control-p>", guarded(lambda: self.preview() if not self.busy else None))
+        root.bind("<Control-Return>", guarded(self.apply_selected))
+        root.bind("<Control-z>", guarded(lambda: self.undo_last_batch() if not self._typing() else None))
+        root.bind("<Control-f>", guarded(self._focus_search))
+        root.bind("<Control-a>", lambda event: self._select_all() if self.root.focus_get() == self.tree else None)
+        root.bind("<Control-e>", guarded(self.export_plan))
+        root.bind("<Control-o>", guarded(self._choose_folder))
+        root.bind("<Control-t>", guarded(self.toggle_theme))
+        root.bind("<F1>", guarded(self.show_shortcuts))
+        root.bind("<Escape>", lambda event: self._escape())
+        for index, (key, _, _) in enumerate(PAGES, start=1):
+            root.bind(f"<Control-Key-{index}>", guarded(lambda page=key: self._show_page(page)))
+
+    def _typing(self) -> bool:
+        return isinstance(self.root.focus_get(), (tk.Entry, ttk.Entry, tk.Text))
+
+    def _focus_search(self) -> None:
+        self._show_page("plan")
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, tk.END)
+
+    def _escape(self) -> None:
+        if self.busy:
+            self.cancel_task()
+        elif self.search_var.get():
+            self.search_var.set("")
+
+    def show_shortcuts(self) -> None:
+        ShortcutsDialog(self.root, self.colors)
+
+    # ----------------------------------------------------------------- theme
+    def toggle_theme(self) -> None:
+        self.set_theme("dark" if self.theme_var.get() == "light" else "light")
+
+    def set_theme(self, name: str) -> None:
+        self.theme_var.set(name)
+        self.colors = palette(name)
+        apply_styles(self.style, self.colors, self.scale)
+        self.root.configure(background=self.colors["bg"])
+        self.paint.repaint(self.colors)
+        self._apply_tree_tags()
+        self._highlight_nav()
+        self._fill_select_menu()
+        self._refresh_theme_button()
+        self._refresh_auto_pill()
+        self._draw_art()
+        self._redraw_charts()
+        self.toast.hide()
+        self.ui_state.theme = name
+        save_state(self.state_file, self.ui_state)
+
+    def _refresh_theme_button(self) -> None:
+        self.theme_button.configure(text="☾  Dark mode" if self.theme_var.get() == "light" else "☀  Light mode")
+
+    def _apply_tree_tags(self) -> None:
+        c = self.colors
+        self.tree.tag_configure("alternate", background=c["row_alt"])
+        self.tree.tag_configure("low", background=c["low"])
+        self.tree.tag_configure("duplicate", foreground=c["dup_ink"])
+        self.tree.tag_configure("moved", background=c["moved"], foreground=c["moved_ink"])
+        self.tree.tag_configure("failed", background=c["failed"], foreground=c["failed_ink"])
+        self.history.tag_configure("alternate", background=c["row_alt"])
+        self.history.tag_configure("undone", foreground=c["dup_ink"])
+        self.rules_tree.tag_configure("alternate", background=c["row_alt"])
+        self.roots_tree.tag_configure("missing", foreground=c["dup_ink"])
+
+    # ---------------------------------------------------------------- config
+    def _reload_config(self) -> None:
+        self._invalidate_preview()
         self._load_config_from_entry(show_errors=True, reset_controls=True)
 
-    def _build_styles(self) -> None:
-        style = ttk.Style(self.root)
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10))
-        style.configure("Header.TLabel", font=("Segoe UI", 18, "bold"))
-        style.configure("Muted.TLabel", foreground="#596170")
-        style.configure("Status.TLabel", foreground="#31545c")
-        style.configure("Primary.TButton", font=("Segoe UI", 10, "bold"))
-        style.configure("Treeview", rowheight=28)
-        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
-
-    def _build_layout(self) -> None:
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(2, weight=1)
-
-        header = ttk.Frame(self.root, padding=(18, 14, 18, 8))
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(1, weight=1)
-        ttk.Label(header, text="Smart File Organizer", style="Header.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(header, textvariable=self.status_var, style="Status.TLabel").grid(row=0, column=1, sticky="e")
-
-        controls = ttk.Frame(self.root, padding=(18, 6, 18, 12))
-        controls.grid(row=1, column=0, sticky="ew")
-        controls.columnconfigure(1, weight=1)
-        controls.columnconfigure(4, weight=1)
-
-        ttk.Label(controls, text="Config").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(controls, textvariable=self.config_var).grid(row=0, column=1, columnspan=3, sticky="ew", pady=4)
-        ttk.Button(controls, text="Browse", command=self._choose_config).grid(row=0, column=4, sticky="ew", padx=(8, 0))
-        ttk.Button(
-            controls,
-            text="Reload",
-            command=lambda: self._load_config_from_entry(show_errors=True, reset_controls=True),
-        ).grid(row=0, column=5, sticky="ew", padx=(8, 0))
-
-        ttk.Label(controls, text="Folder").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
-        self.folder_box = ttk.Combobox(controls, textvariable=self.folder_var, values=(), state="normal")
-        self.folder_box.grid(row=1, column=1, columnspan=3, sticky="ew", pady=4)
-        ttk.Button(controls, text="Browse", command=self._choose_folder).grid(row=1, column=4, sticky="ew", padx=(8, 0))
-        ttk.Checkbutton(controls, text="Recursive", variable=self.recursive_var).grid(
-            row=1, column=5, sticky="w", padx=(8, 0)
-        )
-
-        ttk.Label(controls, text="Extensions").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(controls, textvariable=self.extensions_var).grid(row=2, column=1, sticky="ew", pady=4)
-        ttk.Label(controls, text="Categories").grid(row=2, column=2, sticky="w", padx=(12, 8), pady=4)
-        ttk.Entry(controls, textvariable=self.categories_var).grid(row=2, column=3, sticky="ew", pady=4)
-        ttk.Label(controls, text="Limit").grid(row=2, column=4, sticky="e", padx=(8, 8), pady=4)
-        ttk.Entry(controls, textvariable=self.limit_var, width=8).grid(row=2, column=5, sticky="ew", pady=4)
-
-        ttk.Label(controls, text="Min age").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(controls, textvariable=self.min_age_var, width=10).grid(row=3, column=1, sticky="w", pady=4)
-        ttk.Label(controls, text="seconds", style="Muted.TLabel").grid(row=3, column=1, sticky="w", padx=(86, 0))
-        self.preview_button = ttk.Button(
-            controls, text="Preview", style="Primary.TButton", command=self.preview
-        )
-        self.preview_button.grid(row=3, column=3, sticky="ew", padx=(12, 0), pady=4)
-        self.apply_button = ttk.Button(controls, text="Move selected", command=self.apply_selected, state="disabled")
-        self.apply_button.grid(row=3, column=4, sticky="ew", padx=(8, 0), pady=4)
-        self.undo_button = ttk.Button(controls, text="Undo last batch", command=self.undo_last_batch)
-        self.undo_button.grid(row=3, column=5, sticky="ew", padx=(8, 0), pady=4)
-
-        panes = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
-        panes.grid(row=2, column=0, sticky="nsew", padx=18, pady=(0, 12))
-
-        moves_frame = ttk.Frame(panes)
-        moves_frame.columnconfigure(0, weight=1)
-        moves_frame.rowconfigure(1, weight=1)
-        panes.add(moves_frame, weight=4)
-
-        toolbar = ttk.Frame(moves_frame)
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        toolbar.columnconfigure(0, weight=1)
-        ttk.Label(toolbar, textvariable=self.summary_var, style="Muted.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(toolbar, text="Select all", command=self._select_all).grid(row=0, column=1, padx=(8, 0))
-        ttk.Button(toolbar, text="Clear", command=lambda: self.tree.selection_remove(self.tree.selection())).grid(
-            row=0, column=2, padx=(8, 0)
-        )
-
-        columns = ("action", "file", "category", "confidence", "destination", "classifier", "reason", "note")
-        self.tree = ttk.Treeview(moves_frame, columns=columns, show="headings", selectmode="extended")
-        self.tree.grid(row=1, column=0, sticky="nsew")
-        widths = {
-            "action": 96,
-            "file": 180,
-            "category": 120,
-            "confidence": 88,
-            "destination": 280,
-            "classifier": 120,
-            "reason": 240,
-            "note": 140,
-        }
-        headings = {
-            "action": "Action",
-            "file": "File",
-            "category": "Category",
-            "confidence": "Confidence",
-            "destination": "Destination",
-            "classifier": "Classifier",
-            "reason": "Reason",
-            "note": "Note",
-        }
-        for column in columns:
-            self.tree.heading(column, text=headings[column])
-            anchor = "center" if column in {"action", "confidence"} else "w"
-            self.tree.column(column, width=widths[column], minwidth=70, anchor=anchor)
-
-        yscroll = ttk.Scrollbar(moves_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        xscroll = ttk.Scrollbar(moves_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
-        yscroll.grid(row=1, column=1, sticky="ns")
-        xscroll.grid(row=2, column=0, sticky="ew")
-
-        side = ttk.Frame(panes)
-        side.columnconfigure(0, weight=1)
-        side.rowconfigure(1, weight=1)
-        panes.add(side, weight=1)
-
-        ttk.Label(side, text="History", font=("Segoe UI", 12, "bold")).grid(row=0, column=0, sticky="w", pady=(0, 6))
-        self.history = ttk.Treeview(side, columns=("time", "count", "categories"), show="headings", height=12)
-        self.history.heading("time", text="Time")
-        self.history.heading("count", text="Files")
-        self.history.heading("categories", text="Categories")
-        self.history.column("time", width=145, minwidth=120)
-        self.history.column("count", width=52, minwidth=48, anchor="center")
-        self.history.column("categories", width=210, minwidth=140)
-        self.history.grid(row=1, column=0, sticky="nsew")
-        history_scroll = ttk.Scrollbar(side, orient=tk.VERTICAL, command=self.history.yview)
-        self.history.configure(yscrollcommand=history_scroll.set)
-        history_scroll.grid(row=1, column=1, sticky="ns")
-        ttk.Button(side, text="Refresh", command=self.refresh_history).grid(row=2, column=0, sticky="ew", pady=(8, 12))
-
-        roots = ttk.LabelFrame(side, text="Roots", padding=8)
-        roots.grid(row=3, column=0, sticky="nsew")
-        roots.columnconfigure(0, weight=1)
-        self.roots_text = tk.Text(roots, height=9, wrap="none", borderwidth=0, relief="flat")
-        self.roots_text.grid(row=0, column=0, sticky="nsew")
-        self.roots_text.configure(state="disabled")
-
-        footer = ttk.Frame(self.root, padding=(18, 0, 18, 14))
-        footer.grid(row=3, column=0, sticky="ew")
-        footer.columnconfigure(0, weight=1)
-        ttk.Label(footer, textvariable=self.gemini_var, style="Muted.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(footer, text="Open config", command=self._open_config).grid(row=0, column=1, sticky="e")
+    def _invalidate_preview(self, *args: object) -> None:
+        if not self.moves_by_iid:
+            return
+        self.preview_moves = []
+        self.preview_settings = None
+        self._populate_moves([], applied=False)
+        self.file_count_var.set("0")
+        self.category_count_var.set("0")
+        self.apply_button.configure(state="disabled")
+        self.summary_var.set("Settings changed. Preview again to update your plan.")
 
     def _choose_config(self) -> None:
         selected = filedialog.askopenfilename(
@@ -256,10 +1207,13 @@ class SmartSorterApp:
             self._load_config_from_entry(show_errors=True, reset_controls=True)
 
     def _choose_folder(self) -> None:
+        if self.busy:
+            return
         initial = str(Path(self.folder_var.get()).expanduser()) if self.folder_var.get().strip() else str(Path.home())
         selected = filedialog.askdirectory(title="Choose folder to scan", initialdir=initial)
         if selected:
-            self.folder_var.set(selected)
+            self._show_page("plan")
+            self.folder_var.set(str(Path(selected)))
 
     def _open_config(self) -> None:
         path = Path(self.config_var.get()).expanduser()
@@ -271,43 +1225,58 @@ class SmartSorterApp:
             path = Path(self.config_var.get()).expanduser().resolve()
             settings = load_settings(path)
         except (OSError, ValueError, KeyError) as exc:
-            self.status_var.set("Config error")
+            self.status_var.set("Settings problem — see Settings › Settings file")
             if show_errors:
-                messagebox.showerror("Config error", str(exc))
+                messagebox.showerror("Settings problem", str(exc))
             return False
 
         self.config_path = path
         self.settings = settings
-        inboxes = [str(folder) for folder in settings.inbox_folders]
-        self.folder_box.configure(values=[""] + inboxes)
-        if not self.folder_var.get() and inboxes:
-            self.folder_var.set("")
+        self._refresh_folder_choices()
         if reset_controls:
             self.recursive_var.set(settings.recursive)
-        self.status_var.set(f"{len(settings.inbox_folders)} inbox(es) ready")
+        self.status_var.set(f"Ready · {len(settings.inbox_folders)} inbox folders · leave the folder blank to preview them all")
         self.gemini_var.set(self._gemini_state(settings))
+        self._refresh_chips()
         self._set_roots(settings)
         self.refresh_history()
+        self._refresh_rules()
+        if not self.settings_dirty:
+            self._load_settings_form()
+        self.insights_dirty = True
+        if self.current_page == "insights":
+            self.refresh_insights()
+        if self.auto_tidy is not None and self.auto_tidy.running:
+            self.auto_tidy.stop()
+            self._start_auto_tidy()
         return True
 
+    def _refresh_folder_choices(self) -> None:
+        if self.settings is None:
+            return
+        inboxes = [str(folder) for folder in self.settings.inbox_folders]
+        extra = [item for item in self.ui_state.recent_folders if item not in inboxes]
+        self.folder_box.configure(values=[""] + inboxes + extra)
+
     def _set_roots(self, settings: Settings) -> None:
-        lines = [
-            f"{name}: {path}"
-            for name, path in sorted(settings.locations.items())
-            if name in {"Desktop", "Documents", "Downloads", "Home", "Library", "Music", "Pictures", "Videos"}
-        ]
-        self.roots_text.configure(state="normal")
-        self.roots_text.delete("1.0", tk.END)
-        self.roots_text.insert("1.0", "\n".join(lines))
-        self.roots_text.configure(state="disabled")
+        self.roots_tree.delete(*self.roots_tree.get_children())
+        for name, path in sorted(settings.locations.items()):
+            exists = path.exists()
+            self.roots_tree.insert("", tk.END, iid=f"root-{name}", values=("{" + name + "}", str(path),
+                                   "ready" if exists else "made on use"), tags=() if exists else ("missing",))
+
+    def _open_root(self, event: object = None) -> None:
+        selection = self.roots_tree.selection()
+        if selection:
+            winshell.open_path(Path(self.roots_tree.item(selection[0], "values")[1]))
 
     @staticmethod
     def _gemini_state(settings: Settings) -> str:
         if not settings.gemini.enabled:
-            return "Gemini: disabled"
+            return "Gemini: off · sorting uses your rules and file types"
         if os.environ.get("GEMINI_API_KEY"):
             return f"Gemini: ready ({settings.gemini.model})"
-        return f"Gemini: enabled, key missing ({settings.gemini.model})"
+        return f"Gemini: on, but GEMINI_API_KEY is not set ({settings.gemini.model})"
 
     def _selected_folder(self) -> str | None:
         value = self.folder_var.get().strip()
@@ -322,11 +1291,14 @@ class SmartSorterApp:
             limit = parse_optional_int(self.limit_var.get(), minimum=1)
             minimum_age = parse_optional_int(self.min_age_var.get(), minimum=0)
         except ValueError as exc:
-            messagebox.showerror("Input error", str(exc))
+            messagebox.showerror("Filter problem", f"{exc}. Check Max files and Older than under Filters.")
             return None
-        return extensions, limit, minimum_age or 0
+        return extensions, limit, age_to_seconds(minimum_age or 0, self.min_age_unit_var.get())
 
+    # --------------------------------------------------------------- preview
     def preview(self) -> None:
+        if self.busy:
+            return
         if not self._load_config_from_entry(show_errors=True):
             return
         parsed = self._validate_inputs()
@@ -334,13 +1306,28 @@ class SmartSorterApp:
             return
         extensions, limit, minimum_age = parsed
         selected_folder = self._selected_folder()
+        if selected_folder and not Path(selected_folder).expanduser().is_dir():
+            messagebox.showerror("Folder not found", f"This folder doesn't exist (or isn't a folder):\n{selected_folder}")
+            return
         recursive = self.recursive_var.get()
         categories = self._categories()
+        settings = self.settings
+        if settings is None:
+            return
+        if selected_folder:
+            self.ui_state.remember_folder(str(Path(selected_folder).expanduser()))
+            self._refresh_folder_choices()
+            self._refresh_chips()
+        self._show_page("plan")
+        self._invalidate_preview()
+        folders = tuple([Path(selected_folder).expanduser().resolve()] if selected_folder else settings.inbox_folders)
+        cancel = self.cancel_event = threading.Event()
+
+        def progress(done: int, total: int, path: Path) -> None:
+            self.queue.put(("progress", (done, total, f"Looking at {path.name}")))
 
         def work() -> PreviewResult:
-            settings = load_settings(self.config_path)
             organizer = Organizer(settings)
-            folders = [Path(selected_folder).expanduser().resolve()] if selected_folder else list(settings.inbox_folders)
             files: list[Path] = []
             for folder in folders:
                 files.extend(organizer.discover(folder, recursive=recursive, minimum_age=minimum_age))
@@ -348,9 +1335,16 @@ class SmartSorterApp:
                 files = [path for path in files if path.suffix.casefold() in extensions]
             if limit is not None:
                 files = files[:limit]
-            moves = organizer.plan(files)
+            moves = organizer.plan(files, on_progress=progress, should_cancel=cancel.is_set)
             if categories:
                 moves = [move for move in moves if move.classification.category.casefold() in categories]
+            meta: dict[Path, tuple[int | None, float | None]] = {}
+            for move in moves:
+                try:
+                    stat = move.source.stat()
+                    meta[move.source] = (stat.st_size, stat.st_mtime)
+                except OSError:
+                    meta[move.source] = (None, None)
             return PreviewResult(
                 settings=settings,
                 files=files,
@@ -358,63 +1352,1058 @@ class SmartSorterApp:
                 skipped_in_place=organizer.last_skipped_in_place,
                 duplicates=organizer.last_duplicates,
                 gemini_error=organizer.classifier.last_gemini_error,
+                meta=meta,
+                folders=folders,
+                recursive=recursive,
             )
 
-        self._start_task("Scanning...", work, self._show_preview)
+        where = Path(selected_folder).name if selected_folder else "your inbox folders"
+        self._start_task(f"Looking through {where}…", work, self._show_preview, cancellable=True)
 
-    def apply_selected(self) -> None:
-        selected = list(self.tree.selection())
-        moves = [self.moves_by_iid[iid] for iid in selected if iid in self.moves_by_iid]
+    def _show_preview(self, payload: object) -> None:
+        result = payload if isinstance(payload, PreviewResult) else None
+        if result is None:
+            return
+        self.settings = result.settings
+        self.preview_settings = result.settings
+        self.preview_folders = result.folders
+        self.preview_recursive = result.recursive
+        self.meta = dict(result.meta)
+        self._populate_moves(result.moves, applied=False)
+        self.preview_moves = list(result.moves)
+        self.file_count_var.set(str(len(result.moves)))
+        self.category_count_var.set(str(len({move.classification.category for move in result.moves})))
+        categories = sorted({move.classification.category for move in result.moves}, key=str.casefold)
+        self.category_filter.configure(values=(ALL_CATEGORIES, *categories))
+        if self.category_filter_var.get() not in categories:
+            self.category_filter_var.set(ALL_CATEGORIES)
+        self._render_plan()
+        self._select_all()
+        extras = []
+        if result.skipped_in_place:
+            extras.append(f"{result.skipped_in_place} already in place")
+        if result.duplicates:
+            extras.append(f"{result.duplicates} duplicate(s)")
+        extra_text = f" ({', '.join(extras)})" if extras else ""
+        self.status_var.set(f"Previewed {len(result.moves)} action(s) from {len(result.files)} file(s){extra_text}")
+        self.last_scan_var.set(f"Last preview {time.strftime('%H:%M')} · {len(result.files)} file(s) checked")
+        if result.gemini_error:
+            self.gemini_var.set(f"Gemini fallback used: {result.gemini_error}"[:90])
+        else:
+            self.gemini_var.set(self._gemini_state(result.settings))
+        if not result.moves:
+            self.empty_label.configure(text="All tidy here — nothing to move.\nTry another folder or include subfolders.")
+        self._update_selection()
+
+    # --------------------------------------------------------- plan table
+    def _populate_moves(self, moves: list[PlannedMove], *, applied: bool) -> None:
+        self.moves_by_iid.clear()
+        self.row_state.clear()
+        self.row_error.clear()
+        self.row_order = []
+        for index, move in enumerate(moves):
+            iid = f"move-{index}"
+            self.moves_by_iid[iid] = move
+            self.row_state[iid] = ("skipped" if move.note == "duplicate skipped" else "moved") if applied else "pending"
+            self.row_order.append(iid)
         if not moves:
-            messagebox.showinfo("Move selected", "Select at least one preview row first.")
+            self.empty_label.configure(text="A fresh start is a click away.\nPreview a folder to see where everything belongs.")
+        self._render_plan()
+
+    def _schedule_render(self) -> None:
+        if self.search_job:
+            self.root.after_cancel(self.search_job)
+        self.search_job = self.root.after(140, self._render_plan)
+
+    def _row_values(self, iid: str) -> tuple[str, ...]:
+        move = self.moves_by_iid[iid]
+        size, mtime = self.meta.get(move.source, (None, None))
+        state = self.row_state.get(iid, "pending")
+        if state == "pending":
+            action = move_action_label(move, applied=False)
+        else:
+            action = {"moved": "Moved ✓", "failed": "Not moved", "skipped": "Skipped"}.get(state, state)
+        return (
+            move.source.name,
+            format_size(size),
+            format_mtime(mtime),
+            move.classification.category,
+            notifier.friendly_folder(move.destination.parent, Path.home()),
+            action,
+            format_confidence(move.classification.confidence),
+            move.classification.source,
+            move.classification.reason,
+            self.row_error.get(iid) or move.note,
+        )
+
+    def _row_tags(self, iid: str, position: int) -> tuple[str, ...]:
+        move = self.moves_by_iid[iid]
+        state = self.row_state.get(iid, "pending")
+        tags = ["alternate"] if position % 2 else []
+        if state == "moved":
+            tags.append("moved")
+        elif state == "failed":
+            tags.append("failed")
+        elif "duplicate" in move.note:
+            tags.append("duplicate")
+        elif move.classification.confidence < LOW_CONFIDENCE:
+            tags.append("low")
+        return tuple(tags)
+
+    def _sort_key(self, iid: str) -> object:
+        move = self.moves_by_iid[iid]
+        size, mtime = self.meta.get(move.source, (None, None))
+        column = self.sort_column
+        if column == "size":
+            return size or 0
+        if column == "modified":
+            return mtime or 0
+        if column == "confidence":
+            return move.classification.confidence
+        index = [key for key, _, _ in PLAN_COLUMNS].index(column) if column in dict((k, 0) for k, _, _ in PLAN_COLUMNS) else 0
+        return str(self._row_values(iid)[index]).casefold()
+
+    def _sort_by(self, column: str) -> None:
+        if self.sort_column == column:
+            self.sort_descending = not self.sort_descending
+        else:
+            self.sort_column, self.sort_descending = column, column in ("size", "modified", "confidence")
+        self._refresh_headings()
+        self._render_plan()
+
+    def _refresh_headings(self) -> None:
+        for key, title, _ in PLAN_COLUMNS:
+            arrow = (" ▼" if self.sort_descending else " ▲") if key == self.sort_column else ""
+            self.tree.heading(key, text=title + arrow)
+
+    def _visible_iids(self) -> list[str]:
+        query = self.search_var.get().strip()
+        category = self.category_filter_var.get()
+        view = self.view_filter_var.get()
+        rows = [iid for iid in self.row_order if iid in self.moves_by_iid and matches_filters(
+            self.moves_by_iid[iid], query=query, category=category, view=view,
+            size=self.meta.get(self.moves_by_iid[iid].source, (None, None))[0], state=self.row_state.get(iid, "pending"))]
+        if self.sort_column:
+            rows.sort(key=self._sort_key, reverse=self.sort_descending)
+        return rows
+
+    def _render_plan(self) -> None:
+        if self.search_job:
+            try:
+                self.root.after_cancel(self.search_job)
+            except tk.TclError:
+                pass
+            self.search_job = None
+        selected = set(self.tree.selection())
+        children = self.tree.get_children()
+        if children:
+            self.tree.delete(*children)
+        rows = self._visible_iids()
+        for position, iid in enumerate(rows):
+            self.tree.insert("", tk.END, iid=iid, values=self._row_values(iid), tags=self._row_tags(iid, position))
+        keep = [iid for iid in rows if iid in selected]
+        if keep:
+            self.tree.selection_set(keep)
+        if rows:
+            self.empty_label.place_forget()
+        else:
+            if self.moves_by_iid:
+                self.empty_label.configure(text="No rows match the search or filters.\nPress Esc to clear the search.")
+            self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
+        self._toggle_details()
+        total = len(self.moves_by_iid)
+        if total:
+            shown = f"Showing {len(rows)} of {total} · " if len(rows) != total else ""
+            visible = [self.moves_by_iid[iid] for iid in rows if self.row_state.get(iid) == "pending"]
+            self.summary_var.set(shown + category_summary(visible or [self.moves_by_iid[iid] for iid in rows]))
+        self._update_selection()
+
+    def _selected_pending(self) -> list[str]:
+        return [iid for iid in self.tree.selection() if iid in self.moves_by_iid
+                and self.row_state.get(iid) == "pending" and self.moves_by_iid[iid].note != "duplicate skipped"]
+
+    def _update_selection(self) -> None:
+        selected = self._selected_pending()
+        self.selected_count_var.set(str(len(selected)) if self.preview_moves else "0")
+        total = sum(self.meta.get(self.moves_by_iid[iid].source, (0, None))[0] or 0 for iid in selected)
+        self.selected_size_var.set(format_size(total) if selected and self.preview_moves else "0 B")
+        enabled = bool(selected and self.preview_moves and not self.busy)
+        self.apply_button.configure(state="normal" if enabled else "disabled",
+                                    text=f"Organize selected ({len(selected)})" if enabled else "Organize selected")
+        self._show_details()
+
+    def _show_details(self) -> None:
+        if not self.details_var.get():
             return
-        if not messagebox.askyesno("Move selected", f"Move {len(moves)} selected file(s)?"):
+        selection = [iid for iid in self.tree.selection() if iid in self.moves_by_iid]
+        if not selection:
+            self.detail_title.configure(text="Select a row to see the full story.")
+            for label in self.detail_values.values():
+                label.configure(text="")
             return
-
-        def work() -> ApplyResult:
-            settings = load_settings(self.config_path)
-            organizer = Organizer(settings)
-            batch_id, results = organizer.apply(moves)
-            self._notify_moves(results, settings)
-            return ApplyResult(settings=settings, batch_id=batch_id, moves=results)
-
-        self._start_task("Moving selected files...", work, self._show_apply)
-
-    def undo_last_batch(self) -> None:
-        if not messagebox.askyesno("Undo last batch", "Restore the most recent move batch?"):
+        if len(selection) > 1:
+            moves = [self.moves_by_iid[iid] for iid in selection]
+            size = sum(self.meta.get(move.source, (0, None))[0] or 0 for move in moves)
+            folders = len({move.destination.parent for move in moves})
+            self.detail_title.configure(text=f"{len(selection)} rows selected · {format_size(size)}")
+            sources = len({move.source.parent for move in moves})
+            self.detail_values["Path"].configure(text=f"from {sources} folder(s)  →  into {folders} folder(s)")
+            self.detail_values["Why"].configure(text=category_summary(moves))
             return
+        iid = selection[0]
+        move = self.moves_by_iid[iid]
+        size, mtime = self.meta.get(move.source, (None, None))
+        parts = [move.source.name, format_size(size), f"modified {format_mtime(mtime)}" if mtime else ""]
+        self.detail_title.configure(text="  ·  ".join(part for part in parts if part))
+        self.detail_values["Path"].configure(text=f"{move.source.parent}  →  {move.destination}")
+        why = f"{move.classification.reason}  ·  {move.classification.source}  ·  {format_confidence(move.classification.confidence)}"
+        note = self.row_error.get(iid) or move.note
+        self.detail_values["Why"].configure(text=why + (f"  ·  {note}" if note else ""))
 
-        def work() -> tuple[str | None, int, list[str]]:
-            settings = load_settings(self.config_path)
-            organizer = Organizer(settings)
-            return organizer.undo_last_batch()
+    def _select_all(self) -> None:
+        children = self.tree.get_children()
+        if children:
+            self.tree.selection_set(children)
 
-        self._start_task("Restoring last batch...", work, self._show_undo)
+    def _invert_selection(self) -> None:
+        selected = set(self.tree.selection())
+        self.tree.selection_set([iid for iid in self.tree.get_children() if iid not in selected])
 
-    def refresh_history(self) -> None:
-        if self.worker and self.worker.is_alive():
+    def _select_confident(self) -> None:
+        self.tree.selection_set([iid for iid in self.tree.get_children()
+                                 if self.moves_by_iid[iid].classification.confidence >= HIGH_CONFIDENCE])
+
+    def _select_same_category(self, category: str | None = None) -> None:
+        if category is None:
+            selection = self.tree.selection()
+            if not selection:
+                return
+            category = self.moves_by_iid[selection[0]].classification.category
+        self.tree.selection_set([iid for iid in self.tree.get_children()
+                                 if self.moves_by_iid[iid].classification.category == category])
+
+    def _open_selected_destination(self, event: object = None) -> None:
+        selected = self.tree.selection()
+        if selected and selected[0] in self.moves_by_iid:
+            move = self.moves_by_iid[selected[0]]
+            winshell.open_path(move.destination.parent if self.row_state.get(selected[0]) == "moved"
+                               else move.destination.parent)
+
+    def _current_path(self, iid: str) -> Path:
+        move = self.moves_by_iid[iid]
+        return move.destination if self.row_state.get(iid) == "moved" else move.source
+
+    def _plan_menu(self, event: tk.Event) -> None:
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        self.tree.focus(iid)
+        move = self.moves_by_iid[iid]
+        pending = self.row_state.get(iid) == "pending"
+        c = self.colors
+        menu = tk.Menu(self.root, tearoff=False, background=c["card"], foreground=c["ink"],
+                       activebackground=c["selected"], activeforeground=c["selected_ink"],
+                       disabledforeground=c["faint"])
+        current = self._current_path(iid)
+        menu.add_command(label="Open file", command=lambda: winshell.open_path(current))
+        menu.add_command(label="Show in Explorer", command=lambda: winshell.reveal(current))
+        menu.add_command(label="Open destination folder", command=lambda: winshell.open_path(move.destination.parent))
+        menu.add_separator()
+        menu.add_command(label="Change category…", command=self.change_category,
+                         state="normal" if pending and not self.busy else "disabled")
+        menu.add_command(label=f"Select all “{move.classification.category}”",
+                         command=lambda: self._select_same_category(move.classification.category))
+        menu.add_command(label="Remove from plan", accelerator="Del", command=self.remove_selected_rows,
+                         state="normal" if pending else "disabled")
+        menu.add_separator()
+        menu.add_command(label="Copy file path", command=lambda: self._copy(str(current)))
+        menu.add_command(label="Copy destination path", command=lambda: self._copy(str(move.destination)))
+        menu.add_separator()
+        suffix = move.source.suffix.casefold()
+        menu.add_command(label=f"Never sort {suffix} files" if suffix else "Never sort files without a type",
+                         command=lambda: self.ignore_kind(extension=suffix) if suffix else None,
+                         state="normal" if suffix and not self.busy else "disabled")
+        menu.add_command(label=f"Never sort “{move.source.name}”",
+                         command=lambda: self.ignore_kind(pattern=move.source.name),
+                         state="normal" if not self.busy else "disabled")
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _copy(self, text: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status_var.set("Copied to the clipboard")
+
+    def remove_selected_rows(self) -> None:
+        targets = [iid for iid in self.tree.selection() if self.row_state.get(iid) == "pending"]
+        if not targets or self.busy:
+            return
+        for iid in targets:
+            self.moves_by_iid.pop(iid, None)
+            self.row_state.pop(iid, None)
+        self.row_order = [iid for iid in self.row_order if iid in self.moves_by_iid]
+        self.preview_moves = [self.moves_by_iid[iid] for iid in self.row_order if self.row_state.get(iid) == "pending"]
+        self.file_count_var.set(str(len(self.moves_by_iid)))
+        self.category_count_var.set(str(len({move.classification.category for move in self.moves_by_iid.values()})))
+        self._render_plan()
+        self.status_var.set(f"Removed {len(targets)} row(s) from the plan — those files stay where they are")
+
+    def change_category(self) -> None:
+        targets = [iid for iid in self.tree.selection() if self.row_state.get(iid) == "pending"]
+        if not targets or self.preview_settings is None:
+            return
+        organizer = Organizer(self.preview_settings)
+        current = self.moves_by_iid[targets[0]].classification.category
+        dialog = CategoryDialog(self.root, self.colors, categories=organizer.categories(), current=current,
+                                count=len(targets))
+        category = dialog.result
+        if not category:
+            return
+        problems: list[str] = []
+        for iid in targets:
+            reserved = {move.destination for key, move in self.moves_by_iid.items() if key != iid}
+            try:
+                self.moves_by_iid[iid] = organizer.retarget(self.moves_by_iid[iid], category, reserved=reserved)
+            except ValueError as exc:
+                problems.append(str(exc))
+        self.preview_moves = [self.moves_by_iid[iid] for iid in self.row_order if self.row_state.get(iid) == "pending"]
+        categories = sorted({move.classification.category for move in self.moves_by_iid.values()}, key=str.casefold)
+        self.category_filter.configure(values=(ALL_CATEGORIES, *categories))
+        self.category_count_var.set(str(len(categories)))
+        self._render_plan()
+        self.status_var.set(f"Moved {len(targets) - len(problems)} row(s) to {category}")
+        if problems:
+            messagebox.showinfo("Change category", "\n".join(problems[:8]))
+
+    def ignore_kind(self, *, extension: str | None = None, pattern: str | None = None) -> None:
+        what = f"{extension} files" if extension else f"files named “{pattern}”"
+        if not messagebox.askyesno("Leave these alone", f"Never sort {what} again?\n\n"
+                                   "You can change this later under Settings › Leave these alone."):
             return
         try:
-            settings = load_settings(Path(self.config_var.get()).expanduser())
-            rows = Organizer(settings).history(limit=12)
-        except (OSError, ValueError, KeyError):
+            config_store.add_ignore(self.config_path, extension=extension, pattern=pattern)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Settings problem", str(exc))
             return
-        for iid in self.history.get_children():
-            self.history.delete(iid)
-        for index, row in enumerate(rows):
+        removed = [iid for iid, move in self.moves_by_iid.items() if self.row_state.get(iid) == "pending" and (
+            (extension and move.source.suffix.casefold() == extension) or
+            (pattern and move.source.name.casefold() == pattern.casefold()))]
+        for iid in removed:
+            self.moves_by_iid.pop(iid, None)
+            self.row_state.pop(iid, None)
+        self.row_order = [iid for iid in self.row_order if iid in self.moves_by_iid]
+        self.preview_moves = [self.moves_by_iid[iid] for iid in self.row_order if self.row_state.get(iid) == "pending"]
+        self.file_count_var.set(str(len(self.moves_by_iid)))
+        self.settings_dirty = False
+        self._load_config_from_entry(show_errors=True)
+        self._render_plan()
+        self.toast.show(f"Got it — {what} will be left alone.", duration_ms=6000)
+
+    def export_plan(self) -> None:
+        if not self.moves_by_iid:
+            messagebox.showinfo("Export plan", "Preview a folder first — there's nothing to export yet.")
+            return
+        target = filedialog.asksaveasfilename(title="Export plan", defaultextension=".csv",
+                                              initialfile=f"sorting-plan-{time.strftime('%Y%m%d-%H%M')}.csv",
+                                              filetypes=(("CSV spreadsheet", "*.csv"),))
+        if not target:
+            return
+        try:
+            with open(target, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(("file", "status", "category", "confidence", "recognized_by", "reason", "note",
+                                 "size_bytes", "modified", "source", "destination"))
+                for iid in self.row_order:
+                    move = self.moves_by_iid[iid]
+                    size, mtime = self.meta.get(move.source, (None, None))
+                    writer.writerow((move.source.name, self.row_state.get(iid, ""), move.classification.category,
+                                     f"{move.classification.confidence:.2f}", move.classification.source,
+                                     move.classification.reason, self.row_error.get(iid) or move.note,
+                                     size if size is not None else "", format_mtime(mtime), str(move.source),
+                                     str(move.destination)))
+        except OSError as exc:
+            messagebox.showerror("Export plan", str(exc))
+            return
+        self.toast.show(f"Saved {len(self.row_order)} rows to {Path(target).name}",
+                        [("Show file", lambda: winshell.reveal(Path(target)))])
+
+    # ----------------------------------------------------------------- apply
+    def apply_selected(self) -> None:
+        if self.busy or not self.preview_moves or self.preview_settings is None:
+            return
+        selected = self._selected_pending()
+        moves = [self.moves_by_iid[iid] for iid in selected]
+        if not moves:
+            messagebox.showinfo("Organize", "Select at least one row that still needs organizing.")
+            return
+        if not messagebox.askyesno("Organize selected", confirm_text(moves, {k: v[0] for k, v in self.meta.items()})):
+            return
+
+        settings = self.preview_settings
+        folders = self.preview_folders
+        cleanup = settings.cleanup_empty_folders and self.preview_recursive
+
+        def progress(done: int, total: int, path: Path) -> None:
+            self.queue.put(("progress", (done, total, f"Moving {path.name}")))
+
+        def work() -> ApplyResult:
+            organizer = Organizer(settings)
+            with self.fs_lock:
+                batch_id, results = organizer.apply(moves, on_progress=progress)
+                cleaned = sum(organizer.remove_empty_folders(folder) for folder in folders) if cleanup else 0
+            self._notify_moves(results, settings)
+            return ApplyResult(settings=settings, batch_id=batch_id, moves=results,
+                               failures=list(organizer.last_failures), cleaned=cleaned)
+
+        self.pending_apply = set(selected)
+        self._start_task(f"Moving {len(moves)} file(s)…", work, self._show_apply)
+
+    def _show_apply(self, payload: object) -> None:
+        result = payload if isinstance(payload, ApplyResult) else None
+        if result is None:
+            return
+        self.settings = result.settings
+        sent = getattr(self, "pending_apply", set())
+        by_source = {self.moves_by_iid[iid].source: iid for iid in sent if iid in self.moves_by_iid}
+        handled: set[str] = set()
+        for move in result.moves:
+            iid = by_source.get(move.source)
+            if iid:
+                self.moves_by_iid[iid] = move
+                self.row_state[iid] = "skipped" if move.note == "duplicate skipped" else "moved"
+                handled.add(iid)
+        for move, reason in result.failures:
+            iid = by_source.get(move.source)
+            if iid:
+                self.row_state[iid] = "failed"
+                self.row_error[iid] = f"Couldn't move: {reason}"
+                handled.add(iid)
+        for iid in sent - handled:
+            if iid in self.moves_by_iid:
+                self.row_state[iid] = "failed"
+                self.row_error[iid] = "File was no longer there"
+        self.preview_moves = [self.moves_by_iid[iid] for iid in self.row_order if self.row_state.get(iid) == "pending"]
+        if not self.preview_moves:
+            self.preview_settings = None
+        self.tree.selection_remove(self.tree.selection())
+        self._render_plan()
+        moved = [move for move in result.moves if move.note != "duplicate skipped"]
+        folders = len({move.destination.parent for move in moved})
+        status = f"Organized {len(moved)} file(s) into {folders} folder(s)"
+        if result.failures:
+            status += f" · {len(result.failures)} couldn't be moved"
+        if result.cleaned:
+            status += f" · tidied {result.cleaned} empty folder(s)"
+        self.status_var.set(status)
+        actions: list[tuple[str, Callable[[], None]]] = []
+        if moved:
+            actions.append(("Undo", lambda: self.undo_batch(result.batch_id, confirm=False)))
+            actions.append(("Open folder", lambda: winshell.open_path(moved[0].destination.parent)))
+        self.toast.show(f"✓  {status}.", actions, duration_ms=12000)
+        self._update_selection()
+        self.refresh_history()
+        self.insights_dirty = True
+        if result.failures:
+            lines = [f"{move.source.name}: {reason}" for move, reason in result.failures[:8]]
+            if len(result.failures) > 8:
+                lines.append(f"…and {len(result.failures) - 8} more")
+            messagebox.showwarning("Some files stayed put",
+                                   "These files are probably open in another app:\n\n" + "\n".join(lines))
+
+    # ------------------------------------------------------------------ undo
+    def undo_last_batch(self) -> None:
+        if self.busy:
+            return
+        if not self._load_config_from_entry(show_errors=True):
+            return
+        if not messagebox.askyesno("Undo last batch", "Put the most recent batch of files back where they came from?"):
+            return
+        self._run_undo(None)
+
+    def undo_batch(self, batch_id: str, *, confirm: bool = True) -> None:
+        if self.busy or self.settings is None:
+            return
+        if confirm and not messagebox.askyesno("Undo batch", "Put every file from this batch back where it came from?"):
+            return
+        self._run_undo(batch_id)
+
+    def _run_undo(self, batch_id: str | None) -> None:
+        settings = self.settings
+        if settings is None:
+            return
+        self._invalidate_preview()
+
+        def work() -> tuple[str | None, int, list[str]]:
+            organizer = Organizer(settings)
+            with self.fs_lock:
+                return organizer.undo_batch(batch_id)
+
+        self._start_task("Putting files back…", work, self._show_undo)
+
+    def _show_undo(self, payload: object) -> None:
+        batch_id, restored, warnings = payload  # type: ignore[misc]
+        if batch_id is None:
+            self.status_var.set("Nothing to undo")
+            messagebox.showinfo("Undo", "Nothing is available to undo.")
+            return
+        self.status_var.set(f"Put back {restored} file(s) from batch {batch_id[:8]}")
+        self.toast.show(f"↺  Put back {restored} file(s) where they came from.", duration_ms=7000)
+        if warnings:
+            messagebox.showwarning("Undo finished with warnings", "\n".join(warnings[:12]))
+        self.refresh_history()
+        self.insights_dirty = True
+        if self.current_page == "insights":
+            self.refresh_insights()
+
+    # --------------------------------------------------------------- history
+    def refresh_history(self) -> None:
+        settings = self.settings
+        if settings is None:
+            try:
+                settings = load_settings(Path(self.config_var.get()).expanduser())
+            except (OSError, ValueError, KeyError):
+                return
+        try:
+            self.history_data = Organizer(settings).history(limit=5000)
+        except OSError:
+            return
+        self._render_history()
+
+    def _render_history(self) -> None:
+        children = self.history.get_children()
+        if children:
+            self.history.delete(*children)
+        self.history_rows.clear()
+        terms = self.history_search_var.get().casefold().split()
+        shown = 0
+        for index, row in enumerate(self.history_data):
             categories = row.get("categories", {})
-            if isinstance(categories, dict):
-                category_text = ", ".join(
-                    f"{name}: {count}" for name, count in sorted(categories.items())
-                )
+            category_text = ", ".join(f"{name}: {count}" for name, count in sorted(
+                categories.items(), key=lambda item: -int(item[1]))) if isinstance(categories, dict) else ""
+            count, undone = int(row.get("count", 0)), int(row.get("undone", 0))
+            values = (format_local_time(row.get("timestamp", "")), relative_time(row.get("timestamp", "")),
+                      count, batch_status(count, undone), category_text)
+            if terms and not all(term in " ".join(str(value) for value in values).casefold() for term in terms):
+                continue
+            iid = f"history-{index}"
+            self.history_rows[iid] = row
+            tags = ["alternate"] if shown % 2 else []
+            if undone >= count:
+                tags.append("undone")
+            self.history.insert("", tk.END, iid=iid, values=values, tags=tuple(tags))
+            shown += 1
+        if self.history_data:
+            self.history_empty.place_forget()
+            self.history_note.configure(text=f"{len(self.history_data)} batch(es) · double-click one to see its files")
+        else:
+            self.history_empty.place(relx=0.5, rely=0.5, anchor="center")
+            self.history_note.configure(text="")
+
+    def _selected_batch(self) -> dict[str, Any] | None:
+        selection = self.history.selection()
+        if not selection:
+            messagebox.showinfo("Activity", "Select a batch first.")
+            return None
+        return self.history_rows.get(selection[0])
+
+    def _view_batch(self) -> None:
+        batch = self._selected_batch()
+        if batch is None or self.settings is None:
+            return
+        records = Organizer(self.settings).batch_records(str(batch.get("batch_id")))
+        BatchDialog(self.root, self.colors, batch=batch, records=records, on_open=winshell.open_path,
+                    on_reveal=winshell.reveal, on_undo=lambda batch_id: self.undo_batch(batch_id))
+
+    def _undo_selected_batch(self) -> None:
+        batch = self._selected_batch()
+        if batch is None:
+            return
+        if int(batch.get("undone", 0)) >= int(batch.get("count", 0)):
+            messagebox.showinfo("Undo batch", "Everything in this batch has already been put back.")
+            return
+        self.undo_batch(str(batch.get("batch_id")))
+
+    def export_history(self) -> None:
+        if self.settings is None:
+            return
+        records = [record for record in Organizer(self.settings).records() if record.get("event") == "move"]
+        if not records:
+            messagebox.showinfo("Export history", "There's no history to export yet.")
+            return
+        target = filedialog.asksaveasfilename(title="Export history", defaultextension=".csv",
+                                              initialfile=f"sorting-history-{time.strftime('%Y%m%d')}.csv",
+                                              filetypes=(("CSV spreadsheet", "*.csv"),))
+        if not target:
+            return
+        undone = {record.get("operation_id") for record in Organizer(self.settings).records() if record.get("event") == "undo"}
+        try:
+            with open(target, "w", newline="", encoding="utf-8-sig") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(("time", "batch", "file", "category", "recognized_by", "reason", "undone", "source", "destination"))
+                for record in records:
+                    writer.writerow((format_local_time(record.get("timestamp", "")), record.get("batch_id", ""),
+                                     Path(str(record.get("source", ""))).name, record.get("category", ""),
+                                     record.get("classifier", ""), record.get("reason", ""),
+                                     "yes" if record.get("operation_id") in undone else "no",
+                                     record.get("source", ""), record.get("destination", "")))
+        except OSError as exc:
+            messagebox.showerror("Export history", str(exc))
+            return
+        self.toast.show(f"Saved {len(records)} moves to {Path(target).name}",
+                        [("Show file", lambda: winshell.reveal(Path(target)))])
+
+    # -------------------------------------------------------------- insights
+    def refresh_insights(self) -> None:
+        if self.settings is None:
+            return
+        try:
+            insights = summarize(Organizer(self.settings).records())
+        except OSError:
+            return
+        self.insights_dirty = False
+        self.latest_insights = insights
+        self.insight_vars["kept"].set(f"{insights.files_kept:,}")
+        self.insight_vars["batches"].set(f"{insights.batches:,}")
+        self.insight_vars["undone"].set(f"{insights.files_undone:,}")
+        self.insight_vars["top"].set(insights.top_category)
+        self.insight_since.configure(text=f"Keeping count since {insights.first_seen}." if insights.first_seen else
+                                     "Organize something and your numbers will appear here.")
+        for child in self.folder_list.winfo_children():
+            child.destroy()
+        home = Path.home()
+        if not insights.top_folders:
+            ttk.Label(self.folder_list, text="Nothing yet", style="CardMuted.TLabel").pack(anchor="w")
+        for folder, count in insights.top_folders:
+            row = ttk.Frame(self.folder_list, style="Card.TFrame")
+            row.pack(fill="x", pady=2)
+            link = ttk.Label(row, text=notifier.friendly_folder(Path(folder), home), style="Link.TLabel", cursor="hand2")
+            link.pack(side="left")
+            link.bind("<Button-1>", lambda event, path=folder: winshell.open_path(Path(path)))
+            ttk.Label(row, text=f"{count:,} files", style="CardSmall.TLabel").pack(side="right")
+        self._redraw_charts()
+
+    def _schedule_chart_redraw(self) -> None:
+        if self.chart_job:
+            self.root.after_cancel(self.chart_job)
+        self.chart_job = self.root.after(120, self._redraw_charts)
+
+    def _redraw_charts(self) -> None:
+        self.chart_job = None
+        insights = self.latest_insights
+        if insights is None:
+            return
+        draw_hbars(self.category_chart, insights.by_category.most_common(8), self.colors,
+                   empty="Organize a few files to see this fill up", scale=self.scale)
+        labels = []
+        for key, value in insights.by_month:
+            year, month = key.split("-")
+            labels.append((time.strftime("%b", time.strptime(month, "%m")), value))
+        draw_columns(self.month_chart, labels, self.colors, scale=self.scale)
+        draw_hbars(self.classifier_chart, insights.by_classifier.most_common(4), self.colors, scale=self.scale)
+
+    # ----------------------------------------------------------------- rules
+    def _refresh_rules(self) -> None:
+        try:
+            raw = config_store.read_raw(self.config_path)
+        except (OSError, ValueError):
+            return
+        self.rules_raw = [rule for rule in raw.get("rules", []) if isinstance(rule, dict)]
+        self.rules_tree.delete(*self.rules_tree.get_children())
+        ordered = sorted(enumerate(self.rules_raw), key=lambda item: -int(item[1].get("priority", 50)))
+        for position, (index, rule) in enumerate(ordered):
+            self.rules_tree.insert("", tk.END, iid=f"rule-{index}", tags=("alternate",) if position % 2 else (), values=(
+                rule.get("priority", 50), rule.get("name", ""), rule.get("destination", ""),
+                ", ".join(rule.get("keywords", [])), ", ".join(rule.get("extensions", [])) or "any"))
+
+    def _rule_dialog(self, rule: dict[str, Any] | None, skip_index: int | None) -> dict[str, Any] | None:
+        if self.settings is None:
+            return None
+        taken = {str(item.get("name", "")) for index, item in enumerate(self.rules_raw) if index != skip_index}
+        dialog = RuleDialog(self.root, self.colors, rule=rule, root_tokens=set(self.settings.locations),
+                            default_root=self.settings.default_location, taken_names=taken)
+        return dialog.result
+
+    def _save_rules(self, rules: list[dict[str, Any]], message: str) -> None:
+        try:
+            config_store.save_rules(self.config_path, rules)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Rules", str(exc))
+            return
+        self._invalidate_preview()
+        self._load_config_from_entry(show_errors=True)
+        self.toast.show(message, duration_ms=5000)
+
+    def add_rule(self) -> None:
+        result = self._rule_dialog(None, None)
+        if result:
+            rule = config_store.rule_to_raw(**result)
+            self._save_rules([*self.rules_raw, rule], f"Added the “{rule['name']}” rule.")
+
+    def _selected_rule_index(self) -> int | None:
+        selection = self.rules_tree.selection()
+        if not selection:
+            messagebox.showinfo("Rules", "Select a rule first.")
+            return None
+        return int(selection[0].split("-", 1)[1])
+
+    def edit_rule(self) -> None:
+        index = self._selected_rule_index()
+        if index is None:
+            return
+        result = self._rule_dialog(self.rules_raw[index], index)
+        if result:
+            rules = list(self.rules_raw)
+            rules[index] = {**rules[index], **config_store.rule_to_raw(**result)}
+            self._save_rules(rules, f"Updated the “{result['name']}” rule.")
+
+    def delete_rule(self) -> None:
+        index = self._selected_rule_index()
+        if index is None:
+            return
+        name = self.rules_raw[index].get("name", "this rule")
+        if messagebox.askyesno("Delete rule", f"Delete the “{name}” rule? Matching files will be sorted by type instead."):
+            self._save_rules([rule for position, rule in enumerate(self.rules_raw) if position != index],
+                             f"Deleted the “{name}” rule.")
+
+    def explain_file(self) -> None:
+        if self.busy or self.settings is None:
+            return
+        selected = filedialog.askopenfilename(title="Choose a file to try", initialdir=str(Path.home() / "Downloads"))
+        if not selected:
+            return
+        settings = self.settings
+        path = Path(selected)
+        self._start_task(f"Looking at {path.name}…", lambda: Organizer(settings).explain(path), self._show_explained)
+
+    def _show_explained(self, payload: object) -> None:
+        if not isinstance(payload, PlannedMove):
+            return
+        self.explained = payload
+        info = payload.classification
+        lines = [
+            f"{payload.source.name}",
+            f"Category:  {info.category}  ({format_confidence(info.confidence)}, {info.source})",
+            f"Would go to:  {payload.destination.parent}",
+            f"Why:  {info.reason}",
+        ]
+        if payload.note:
+            lines.append(f"Note:  {payload.note}")
+        self.try_result.configure(text="\n".join(lines), foreground=self.colors["ink"])
+        self.try_folder_button.grid()
+        self.status_var.set(f"Tried {payload.source.name} — nothing was moved")
+
+    def _preview_explained_folder(self) -> None:
+        if self.explained is not None:
+            self.open_folder_request(str(self.explained.source.parent))
+
+    # -------------------------------------------------------------- settings
+    def _load_settings_form(self) -> None:
+        try:
+            raw = config_store.read_raw(self.config_path)
+        except (OSError, ValueError):
+            return
+        self.loading_form = True
+        try:
+            v = self.s_vars
+            self.inbox_items = [str(item) for item in raw.get("inbox_folders", [])]
+            self.inbox_list.delete(0, tk.END)
+            for item in self.inbox_items:
+                self.inbox_list.insert(tk.END, item)
+            v["library"].set(str(raw.get("library_root", "")))
+            v["duplicate"].set(DUPLICATE_CHOICES.get(str(raw.get("on_duplicate", "separate")).casefold(),
+                                                     DUPLICATE_CHOICES["separate"]))
+            confidence = int(round(float(raw.get("minimum_confidence", 0.0)) * 100))
+            v["confidence"].set(confidence)
+            self.confidence_scale.set(confidence)
+            v["review"].set(str(raw.get("review_location", "{Library}\\Review\\{category}")))
+            v["recursive"].set(bool(raw.get("recursive", False)))
+            v["hidden"].set(bool(raw.get("include_hidden", False)))
+            v["cleanup"].set(bool(raw.get("cleanup_empty_folders", False)))
+            v["min_age"].set(str(raw.get("minimum_age_seconds", 10)))
+            v["interval"].set(str(raw.get("scan_interval_seconds", 15)))
+            v["ignored_ext"].set(", ".join(str(item) for item in raw.get("ignored_extensions", [])))
+            v["patterns"].set(", ".join(str(item) for item in raw.get("ignore_patterns", [])))
+            notifications = raw.get("notifications", {}) if isinstance(raw.get("notifications"), dict) else {}
+            v["notify"].set(bool(notifications.get("enabled", True)))
+            v["notify_max"].set(str(notifications.get("max_files", 5)))
+            gemini = raw.get("gemini", {}) if isinstance(raw.get("gemini"), dict) else {}
+            v["gemini"].set(bool(gemini.get("enabled", True)))
+            v["model"].set(str(gemini.get("model", "gemini-3.6-flash")))
+            v["g_images"].set(bool(gemini.get("send_images", True)))
+            v["g_pdf"].set(bool(gemini.get("send_pdf_files", True)))
+            v["g_text"].set(bool(gemini.get("send_document_text", True)))
+            v["g_subfolder"].set(bool(gemini.get("suggest_subfolder", False)))
+            has_key = bool(os.environ.get("GEMINI_API_KEY"))
+            self.gemini_key_label.configure(
+                text="✓ An API key is set in the GEMINI_API_KEY environment variable." if has_key else
+                "No GEMINI_API_KEY environment variable found — Gemini stays off until one is set.")
+        finally:
+            self.loading_form = False
+        self._set_settings_dirty(False)
+
+    def _mark_settings_dirty(self) -> None:
+        if not self.loading_form:
+            self._set_settings_dirty(True)
+
+    def _set_settings_dirty(self, dirty: bool) -> None:
+        self.settings_dirty = dirty
+        state = "normal" if dirty else "disabled"
+        self.save_button.configure(state=state)
+        self.revert_button.configure(state=state)
+        self.settings_dirty_label.configure(text="● Unsaved changes" if dirty else "All changes saved")
+
+    def _add_inbox(self) -> None:
+        selected = filedialog.askdirectory(title="Add an inbox folder", initialdir=str(Path.home()))
+        if selected:
+            value = str(Path(selected))
+            if value.casefold() not in [item.casefold() for item in self.inbox_items]:
+                self.inbox_items.append(value)
+                self.inbox_list.insert(tk.END, value)
+                self._mark_settings_dirty()
+
+    def _remove_inbox(self) -> None:
+        selection = self.inbox_list.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        self.inbox_list.delete(index)
+        del self.inbox_items[index]
+        self._mark_settings_dirty()
+
+    def _choose_library(self) -> None:
+        selected = filedialog.askdirectory(title="Choose the library folder", initialdir=str(Path.home()))
+        if selected:
+            self.s_vars["library"].set(str(Path(selected)))
+
+    def _collect_settings_raw(self) -> dict[str, Any]:
+        v = self.s_vars
+        raw = config_store.read_raw(self.config_path)
+
+        def whole(key: str, label: str, minimum: int) -> int:
+            try:
+                number = int(str(v[key].get()).strip())
+            except ValueError:
+                raise ValueError(f"{label} must be a whole number") from None
+            if number < minimum:
+                raise ValueError(f"{label} must be {minimum} or more")
+            return number
+
+        if not self.inbox_items:
+            raise ValueError("Add at least one inbox folder")
+        raw["inbox_folders"] = list(self.inbox_items)
+        library = str(v["library"].get()).strip()
+        if not library:
+            raise ValueError("Choose a library folder")
+        if library != raw.get("library_root"):
+            raw["library_root"] = library
+            if isinstance(raw.get("locations"), dict) and "Library" in raw["locations"]:
+                raw["locations"]["Library"] = library
+        chosen = str(v["duplicate"].get())
+        raw["on_duplicate"] = next((key for key, label in DUPLICATE_CHOICES.items() if label == chosen), "separate")
+        raw["minimum_confidence"] = round(int(v["confidence"].get()) / 100, 2)
+        raw["review_location"] = str(v["review"].get()).strip() or "{Library}\\Review\\{category}"
+        raw["recursive"] = bool(v["recursive"].get())
+        raw["include_hidden"] = bool(v["hidden"].get())
+        raw["cleanup_empty_folders"] = bool(v["cleanup"].get())
+        raw["minimum_age_seconds"] = whole("min_age", "Wait before sorting", 0)
+        raw["scan_interval_seconds"] = whole("interval", "Auto-tidy interval", 2)
+        raw["ignored_extensions"] = sorted(parse_extensions(str(v["ignored_ext"].get())))
+        raw["ignore_patterns"] = split_list(str(v["patterns"].get()))
+        notifications = raw.get("notifications", {}) if isinstance(raw.get("notifications"), dict) else {}
+        raw["notifications"] = {**notifications, "enabled": bool(v["notify"].get()),
+                                "max_files": whole("notify_max", "Files per notification", 1)}
+        gemini = raw.get("gemini", {}) if isinstance(raw.get("gemini"), dict) else {}
+        raw["gemini"] = {**gemini, "enabled": bool(v["gemini"].get()),
+                         "model": str(v["model"].get()).strip() or "gemini-3.6-flash",
+                         "send_images": bool(v["g_images"].get()), "send_pdf_files": bool(v["g_pdf"].get()),
+                         "send_document_text": bool(v["g_text"].get()),
+                         "suggest_subfolder": bool(v["g_subfolder"].get())}
+        return raw
+
+    def save_settings(self) -> None:
+        try:
+            raw = self._collect_settings_raw()
+            config_store.save_raw(self.config_path, raw)
+        except (OSError, ValueError, KeyError) as exc:
+            messagebox.showerror("Couldn't save settings", str(exc))
+            return
+        self._set_settings_dirty(False)
+        self._invalidate_preview()
+        self._load_config_from_entry(show_errors=True, reset_controls=True)
+        self.toast.show("✓  Settings saved. A backup of the previous file was kept as config.json.bak.", duration_ms=6000)
+
+    def _toggle_startup(self) -> None:
+        enabled = bool(self.startup_var.get())
+        try:
+            winshell.set_startup(enabled)
+        except OSError as exc:
+            self.startup_var.set(not enabled)
+            messagebox.showerror("Open at sign-in", str(exc))
+            return
+        self.toast.show("Smart File Organizer will open when you sign in." if enabled else
+                        "Smart File Organizer won't open at sign-in anymore.", duration_ms=5000)
+
+    # ----------------------------------------------------------- auto-tidy
+    def _set_auto_tidy(self, enabled: bool, *, confirm: bool = True) -> None:
+        running = self.auto_tidy is not None and self.auto_tidy.running
+        if enabled == running:
+            self.auto_tidy_var.set(running)
+            return
+        if enabled:
+            if self.settings is None:
+                self.auto_tidy_var.set(False)
+                return
+            if confirm and not messagebox.askyesno(
+                    "Turn on auto-tidy",
+                    f"Auto-tidy checks your {len(self.settings.inbox_folders)} inbox folder(s) every "
+                    f"{self.settings.scan_interval_seconds} seconds and moves settled files straight away — "
+                    "including files that are already there.\n\nEvery batch shows up in Activity and can be undone. "
+                    "Turn it on?"):
+                self.auto_tidy_var.set(False)
+                return
+            self._start_auto_tidy()
+            self.toast.show("Auto-tidy is on. New files will find their homes by themselves.", duration_ms=5000)
+        else:
+            if self.auto_tidy is not None:
+                self.auto_tidy.stop()
+            self.auto_tidy = None
+            self.status_var.set("Auto-tidy is off")
+        self.auto_tidy_var.set(enabled)
+        self.ui_state.auto_tidy = enabled
+        save_state(self.state_file, self.ui_state)
+        self._refresh_auto_pill()
+
+    def _start_auto_tidy(self) -> None:
+        if self.settings is None:
+            return
+        self.auto_tidy = AutoTidy(self.settings, self.auto_queue.put, lock=self.fs_lock)
+        self.auto_tidy.start()
+        self.auto_tidy_var.set(True)
+        self._refresh_auto_pill()
+
+    def _refresh_auto_pill(self) -> None:
+        running = self.auto_tidy is not None and self.auto_tidy.running
+        if running and self.auto_tidy is not None:
+            wait = self.auto_tidy.seconds_until_next()
+            self.auto_pill_var.set(f"●  Auto-tidy on · {'checking…' if wait == 0 else f'next in {wait}s'}")
+            self.auto_pill.configure(foreground=self.colors["good"])
+        else:
+            self.auto_pill_var.set("○  Auto-tidy is off")
+            self.auto_pill.configure(foreground=self.colors["sidebar_muted"])
+        self.auto_detail.configure(text=self.last_auto_round if running else "Click to sort new files automatically")
+
+    def _handle_auto_round(self, result: TidyRound) -> None:
+        if result.error:
+            self.last_auto_round = f"Last check hit a problem: {result.error[:80]}"
+            self.status_var.set(f"Auto-tidy problem: {result.error}")
+            return
+        moved = [move for move in result.moves if move.note != "duplicate skipped"]
+        if not moved and not result.failures:
+            return
+        if self.settings is not None:
+            self._notify_moves(moved, self.settings)
+        self.last_auto_round = f"Last sorted {len(moved)} file(s) at {time.strftime('%H:%M')}"
+        status = f"Auto-tidy sorted {len(moved)} file(s)"
+        if result.failures:
+            status += f" · {len(result.failures)} busy file(s) will be retried"
+        self.status_var.set(status)
+        actions: list[tuple[str, Callable[[], None]]] = []
+        if moved and result.batch_id:
+            batch_id = result.batch_id
+            actions.append(("Undo", lambda: self.undo_batch(batch_id, confirm=False)))
+            actions.append(("Open folder", lambda: winshell.open_path(moved[0].destination.parent)))
+        names = ", ".join(move.source.name for move in moved[:2]) + ("…" if len(moved) > 2 else "")
+        self.toast.show(f"✓  Auto-tidy sorted {names}", actions, duration_ms=10000)
+        self.refresh_history()
+        self.insights_dirty = True
+        if self.current_page == "insights":
+            self.refresh_insights()
+
+    # ---------------------------------------------------------------- about
+    def _about_targets(self) -> dict[str, Path]:
+        data_dir = self.config_path.parent
+        targets = {"Settings file": self.config_path, "App data folder": data_dir,
+                   "Error log": data_dir / "desktop-error.log"}
+        if self.settings is not None:
+            targets["History log"] = self.settings.log_file
+        return targets
+
+    def _open_about_path(self, name: str) -> None:
+        path = self._about_targets().get(name)
+        if path is None:
+            return
+        if not path.exists():
+            messagebox.showinfo("Not there yet", f"This file doesn't exist yet:\n{path}")
+            return
+        if path.is_file() and name != "Error log":
+            winshell.reveal(path)
+        else:
+            winshell.open_path(path)
+
+    def _refresh_about(self) -> None:
+        for name, path in self._about_targets().items():
+            self.about_paths[name].configure(text=shorten_path(str(path)) + ("" if path.exists() else "   (not created yet)"))
+        for child in self.health_frame.winfo_children():
+            child.destroy()
+        checks: list[tuple[str, str]] = []
+        if self.settings is None:
+            checks.append(("bad", "Settings file could not be loaded — fix it under Settings › Settings file"))
+        else:
+            checks.append(("good", f"Settings loaded with {len(self.settings.rules)} custom rule(s)"))
+            for folder in self.settings.inbox_folders:
+                checks.append(("good", f"Inbox ready: {shorten_path(str(folder))}") if folder.is_dir() else
+                              ("warn", f"Inbox not found, skipped: {shorten_path(str(folder))}"))
+            gemini = self.settings.gemini
+            if not gemini.enabled:
+                checks.append(("off", "Gemini is off — sorting uses your rules and file types"))
+            elif os.environ.get("GEMINI_API_KEY"):
+                checks.append(("good", f"Gemini ready ({gemini.model})"))
             else:
-                category_text = ""
-            self.history.insert(
-                "",
-                tk.END,
-                iid=f"history-{index}",
-                values=(row.get("timestamp", ""), row.get("count", ""), category_text),
-            )
+                checks.append(("warn", "Gemini is on but GEMINI_API_KEY is not set"))
+            checks.append(("good" if self.settings.notifications.enabled else "off",
+                           "Notifications are " + ("on" if self.settings.notifications.enabled else "off")))
+        running = self.auto_tidy is not None and self.auto_tidy.running
+        checks.append(("good" if running else "off", "Auto-tidy is " + ("on" if running else "off")))
+        startup = winshell.startup_enabled()
+        self.startup_var.set(startup)
+        checks.append(("good" if startup else "off", "Opens at sign-in" if startup else "Doesn't open at sign-in"))
+        glyphs = {"good": ("✓", "good"), "warn": ("!", "warn"), "bad": ("✕", "failed_ink"), "off": ("○", "muted")}
+        for index, (kind, text) in enumerate(checks):
+            glyph, color = glyphs[kind]
+            tk.Label(self.health_frame, text=glyph, font=(SYMBOL_FONT, 10, "bold"), background=self.colors["card"],
+                     foreground=self.colors[color], width=2).grid(row=index, column=0, sticky="w")
+            tk.Label(self.health_frame, text=text, font=(FONT, 10), background=self.colors["card"],
+                     foreground=self.colors["ink"], anchor="w").grid(row=index, column=1, sticky="w", pady=1)
+
+    # ----------------------------------------------------------- background
+    def _tick(self) -> None:
+        if self.tick_id:
+            try:
+                self.root.after_cancel(self.tick_id)  # keep a single loop if called directly
+            except tk.TclError:
+                pass
+        self.tick_count += 1
+        try:
+            while True:
+                self._handle_auto_round(self.auto_queue.get_nowait())
+        except queue.Empty:
+            pass
+        if self.tick_count % 2 == 0:
+            if self.auto_tidy is not None:
+                self._refresh_auto_pill()
+            if self.handoff_dir is not None:
+                request = winshell.take_handoff(self.handoff_dir)
+                if request is not None:
+                    folder = str(request.get("folder") or "")
+                    if folder:
+                        self.open_folder_request(folder)
+                    elif request.get("show", True):
+                        self._bring_to_front()
+        self.tick_id = self.root.after(500, self._tick)
 
     def _notify_moves(self, moves: list[PlannedMove], settings: Settings) -> None:
         if not settings.notifications.enabled:
@@ -439,12 +2428,13 @@ class SmartSorterApp:
             message = "\n".join(lines)
         notifier.notify(title, message, open_folder=moved[0].destination.parent)
 
-    def _start_task(self, label: str, work: Callable[[], object], on_success: Callable[[object], None]) -> None:
+    def _start_task(self, label: str, work: Callable[[], object], on_success: Callable[[object], None], *,
+                    cancellable: bool = False) -> None:
         if self.worker and self.worker.is_alive():
             return
         self.status_var.set(label)
         self.success_handler = on_success
-        self._set_busy(True)
+        self._set_busy(True, cancellable=cancellable)
 
         def runner() -> None:
             try:
@@ -452,20 +2442,43 @@ class SmartSorterApp:
             except Exception as exc:  # The UI thread will show the specific error.
                 self.queue.put(("error", exc))
 
-        self.worker = threading.Thread(target=runner, daemon=True)
+        self.worker = threading.Thread(target=runner, daemon=False)
         self.worker.start()
-        self.root.after(100, self._drain_queue)
+        self.root.after(80, self._drain_queue)
+
+    def cancel_task(self) -> None:
+        if self.busy:
+            self.cancel_event.set()
+            self.status_var.set("Stopping…")
 
     def _drain_queue(self) -> None:
+        finished: tuple[str, object] | None = None
         try:
-            state, payload = self.queue.get_nowait()
+            while True:
+                state, payload = self.queue.get_nowait()
+                if state == "progress":
+                    done, total, label = payload  # type: ignore[misc]
+                    if total:
+                        self.progress.stop()
+                        self.progress.configure(mode="determinate", maximum=max(1, total), value=done)
+                        self.status_var.set(f"{label}  ({min(done + 1, total)} of {total})")
+                    continue
+                finished = (state, payload)
+                break
         except queue.Empty:
+            pass
+        if finished is None:
             if self.worker and self.worker.is_alive():
-                self.root.after(100, self._drain_queue)
+                self.root.after(80, self._drain_queue)
             return
 
+        state, payload = finished
+        self.worker = None
         self._set_busy(False)
         if state == "error":
+            if isinstance(payload, ScanCancelled):
+                self.status_var.set("Scan cancelled — nothing was changed")
+                return
             self.status_var.set("Ready")
             messagebox.showerror("Smart File Organizer", str(payload))
             return
@@ -473,92 +2486,79 @@ class SmartSorterApp:
             self.success_handler(payload)
         self.success_handler = None
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, *, cancellable: bool = False) -> None:
+        self.busy = busy
         state = "disabled" if busy else "normal"
-        for button in (self.preview_button, self.undo_button):
+        for widget in self.input_widgets:
+            try:
+                widget.configure(state=("readonly" if isinstance(widget, ttk.Combobox) and widget is not self.folder_box
+                                        and not busy else state))
+            except tk.TclError:
+                continue
+        if busy:
+            self.progress.grid()
+            self.progress.configure(mode="indeterminate", value=0)
+            self.progress.start(12)
+            if cancellable:
+                self.cancel_button.grid()
+        else:
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=0)
+            self.progress.grid_remove()
+            self.cancel_button.grid_remove()
+        for button in (self.preview_button, self.undo_button, self.try_button):
             button.configure(state=state)
         if busy:
             self.apply_button.configure(state="disabled")
         else:
-            self.apply_button.configure(state="normal" if self.preview_moves else "disabled")
+            self._update_selection()
 
-    def _show_preview(self, payload: object) -> None:
-        result = payload if isinstance(payload, PreviewResult) else None
-        if result is None:
+    def close(self) -> None:
+        if self.busy:
+            messagebox.showinfo("Just a moment", "Please let the current task finish before closing. "
+                                                 "You can minimize the window while you wait.")
             return
-        self.settings = result.settings
-        self.preview_moves = result.moves
-        self._populate_moves(result.moves, applied=False)
-        self._select_all()
-        extras = []
-        if result.skipped_in_place:
-            extras.append(f"{result.skipped_in_place} already in place")
-        if result.duplicates:
-            extras.append(f"{result.duplicates} duplicate(s)")
-        extra_text = f" ({', '.join(extras)})" if extras else ""
-        self.status_var.set(f"Previewed {len(result.moves)} action(s) from {len(result.files)} file(s){extra_text}")
-        self.summary_var.set(category_summary(result.moves))
-        if result.gemini_error:
-            self.gemini_var.set(f"Gemini fallback used: {result.gemini_error}")
+        if self.auto_tidy is not None and self.auto_tidy.running:
+            if not messagebox.askyesno("Close and stop auto-tidy?",
+                                       "Auto-tidy stops while the app is closed. Close anyway?\n\n"
+                                       "Tip: minimize instead to keep it sorting."):
+                return
+            self.auto_tidy.stop()
+            self.ui_state.auto_tidy = True
+            self._save_ui_state()
+            self.ui_state.auto_tidy = True
+            save_state(self.state_file, self.ui_state)
         else:
-            self.gemini_var.set(self._gemini_state(result.settings))
-        self.apply_button.configure(state="normal" if result.moves else "disabled")
+            self._save_ui_state()
+        self.root.destroy()
 
-    def _show_apply(self, payload: object) -> None:
-        result = payload if isinstance(payload, ApplyResult) else None
-        if result is None:
-            return
-        self.settings = result.settings
-        self.preview_moves = []
-        self._populate_moves(result.moves, applied=True)
-        moved = sum(1 for move in result.moves if move.note != "duplicate skipped")
-        self.status_var.set(f"Applied batch {result.batch_id}: {moved} file(s) moved")
-        self.summary_var.set(category_summary(result.moves))
-        self.apply_button.configure(state="disabled")
-        self.refresh_history()
-
-    def _show_undo(self, payload: object) -> None:
-        batch_id, restored, warnings = payload  # type: ignore[misc]
-        if batch_id is None:
-            self.status_var.set("Nothing to undo")
-            messagebox.showinfo("Undo last batch", "Nothing is available to undo.")
-            return
-        self.status_var.set(f"Restored {restored} file(s) from batch {batch_id}")
-        if warnings:
-            messagebox.showwarning("Undo completed with warnings", "\n".join(warnings))
-        self.refresh_history()
-
-    def _populate_moves(self, moves: list[PlannedMove], *, applied: bool) -> None:
-        self.moves_by_iid.clear()
-        for iid in self.tree.get_children():
-            self.tree.delete(iid)
-        for index, move in enumerate(moves):
-            iid = f"move-{index}"
-            self.moves_by_iid[iid] = move
-            self.tree.insert(
-                "",
-                tk.END,
-                iid=iid,
-                values=(
-                    move_action_label(move, applied=applied),
-                    move.source.name,
-                    move.classification.category,
-                    format_confidence(move.classification.confidence),
-                    str(move.destination),
-                    move.classification.source,
-                    move.classification.reason,
-                    move.note,
-                ),
-            )
-
-    def _select_all(self) -> None:
-        children = self.tree.get_children()
-        if children:
-            self.tree.selection_set(children)
+    def _cancel_timers(self) -> None:
+        """Stop background loops so nothing fires into a destroyed window."""
+        if self.auto_tidy is not None:
+            self.auto_tidy.stop()
+        for job in (self.tick_id, self.search_job, self.chart_job):
+            if job:
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+        self.tick_id = self.search_job = self.chart_job = None
+        self.toast.hide()
 
 
-def run(config_path: Path) -> int:
+def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str | None = None,
+        background: bool = False) -> int:
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartFileOrganizer.Desktop")
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
     root = tk.Tk()
-    SmartSorterApp(root, config_path)
+    icon = Path(__file__).parent / "assets" / "organizer.ico"
+    if icon.exists():
+        root.iconbitmap(default=str(icon))
+    SmartSorterApp(root, config_path, handoff_dir=handoff_dir, start_folder=start_folder, background=background)
     root.mainloop()
     return 0
