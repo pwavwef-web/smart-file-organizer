@@ -8,19 +8,21 @@ from typing import Any, Callable
 
 from .destinations import validate_template
 from .formatting import format_local_time
-from .ui_theme import FONT
+from .ui_glass import style_window
+from .ui_theme import FONT, FONT_SEMI
 
 
 SHORTCUTS: tuple[tuple[str, str], ...] = (
-    ("F5  or  Ctrl+P", "Preview the chosen folder"),
+    ("F5  or  Ctrl+P", "Preview the chosen folder (on Storage: scan again)"),
     ("Ctrl+Enter", "Organize the selected files"),
     ("Ctrl+Z", "Undo the last batch"),
+    ("Ctrl+K", "Find a file you sorted, by any name it has had"),
     ("Ctrl+F", "Search the plan"),
     ("Ctrl+A", "Select every visible row"),
     ("Delete", "Remove selected rows from the plan"),
     ("Ctrl+E", "Export the plan to CSV"),
     ("Ctrl+O", "Choose a folder"),
-    ("Ctrl+1 … Ctrl+6", "Plan · Activity · Insights · Rules · Settings · About"),
+    ("Ctrl+1 … Ctrl+8", "Plan · Activity · Folders · Insights · Storage · Rules · Settings · About"),
     ("Ctrl+T", "Switch light / dark theme"),
     ("Esc", "Cancel a scan, or clear the search"),
     ("F1", "Show these shortcuts"),
@@ -52,6 +54,8 @@ class Dialog(tk.Toplevel):
         x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
         y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 3)
         self.geometry(f"{width}x{height}+{x}+{y}")
+        style_window(self, dark=self.colors.get("mode") == "dark", caption=self.colors["card"],
+                     text=self.colors["ink"])
         self.deiconify()
         self.lift()
         self.focus_force()
@@ -140,8 +144,14 @@ class RuleDialog(Dialog):
 class CategoryDialog(Dialog):
     """Pick a different category for one or more planned files."""
 
-    def __init__(self, parent: tk.Misc, colors: dict[str, str], *, categories: list[str], current: str, count: int) -> None:
+    def __init__(self, parent: tk.Misc, colors: dict[str, str], *, categories: list[str], current: str, count: int,
+                 keyword: str = "", extension: str = "", teach: bool = False) -> None:
         super().__init__(parent, "Change category", colors)
+        # "Always sort files like this here": the rule to learn, read after the dialog closes.
+        self.teach_var = tk.BooleanVar(value=teach)
+        self.keyword_var = tk.StringVar(value=keyword)
+        self.only_type_var = tk.BooleanVar(value=bool(extension))
+        self.extension = extension
         noun = "file" if count == 1 else f"{count} files"
         ttk.Label(self.body, text=f"Where should this {noun} go?", style="Section.TLabel").pack(anchor="w")
         ttk.Label(self.body, text="The destination follows that category's rule.", style="CardMuted.TLabel").pack(
@@ -164,16 +174,57 @@ class CategoryDialog(Dialog):
             self.listbox.selection_set(index)
             self.listbox.see(index)
         self.listbox.bind("<Double-1>", lambda event: self.save())
+
+        teach_box = ttk.Frame(self.body, style="Card.TFrame")
+        teach_box.pack(fill="x", pady=(12, 0))
+        teach_box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(teach_box, text="Always sort files like this here", variable=self.teach_var,
+                        style="Switch.TCheckbutton", command=self._teach_toggled).grid(
+            row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(teach_box, text="Name contains", style="CardSmall.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(6, 0), padx=(0, 8))
+        self.keyword_entry = ttk.Entry(teach_box, textvariable=self.keyword_var)
+        self.keyword_entry.grid(row=1, column=1, sticky="ew", pady=(6, 0))
+        self.only_type = ttk.Checkbutton(teach_box, text=f"Only {extension} files" if extension else "Any file type",
+                                         variable=self.only_type_var)
+        self.only_type.grid(row=2, column=1, sticky="w", pady=(4, 0))
+        if not extension:
+            self.only_type.state(["disabled"])
+        ttk.Label(teach_box, text="Saved as a rule you can edit on the Rules page.", style="CardSmall.TLabel").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self._teach_toggled()
+
         buttons = ttk.Frame(self.body, style="Card.TFrame")
         buttons.pack(fill="x", pady=(12, 0))
         ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="right")
         ttk.Button(buttons, text="Use category", style="Primary.TButton", command=self.save).pack(side="right", padx=(0, 8))
         self.bind("<Return>", lambda event: self.save())
-        self.listbox.focus_set()
-        self.present(360, 460)
+        if teach and not keyword:
+            self.keyword_entry.focus_set()
+        else:
+            self.listbox.focus_set()
+        self.present(420, 600)
+
+    def _teach_toggled(self) -> None:
+        on = bool(self.teach_var.get())
+        self.keyword_entry.state(["!disabled"] if on else ["disabled"])
+        self.only_type.state(["!disabled"] if on and self.extension else ["disabled"])
+
+    @property
+    def learned(self) -> tuple[str, str] | None:
+        """(keyword, extension or "") to remember, when the person asked for it."""
+        keyword = self.keyword_var.get().strip()
+        if not self.teach_var.get() or not keyword:
+            return None
+        return keyword, self.extension if self.only_type_var.get() else ""
 
     def save(self) -> None:
         selection = self.listbox.curselection()
+        if self.teach_var.get() and not self.keyword_var.get().strip():
+            messagebox.showinfo("Always sort files like this",
+                                "Type the part of the name to look for, or switch the option off.", parent=self)
+            self.keyword_entry.focus_set()
+            return
         if selection:
             self.result = self.categories[selection[0]]
         self.destroy()
@@ -190,6 +241,7 @@ class BatchDialog(Dialog):
         self.on_open = on_open
         self.on_reveal = on_reveal
         batch_id = str(batch.get("batch_id", ""))
+        recycled = batch.get("kind") == "recycle"
         kept = sum(1 for record in records if not record.get("undone"))
         ttk.Label(self.body, text=f"{len(records)} file(s) · {format_local_time(batch.get('timestamp', ''))}",
                   style="Section.TLabel").pack(anchor="w")
@@ -200,7 +252,7 @@ class BatchDialog(Dialog):
         self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
         for column, title, width in (("file", "File", 220), ("category", "Category", 110),
                                      ("folder", "Now in", 330), ("state", "State", 80)):
-            self.tree.heading(column, text=title)
+            self.tree.heading(column, text=title, anchor="w")
             self.tree.column(column, width=int(width * self.scale), minwidth=60, stretch=column == "folder")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
@@ -208,17 +260,22 @@ class BatchDialog(Dialog):
         scroll.pack(side="right", fill="y")
         for index, record in enumerate(records):
             undone = bool(record.get("undone"))
-            where = Path(str(record.get("source" if undone else "destination", "")))
-            self.tree.insert("", tk.END, iid=str(index), values=(
-                Path(str(record.get("source", ""))).name, record.get("category", ""), str(where.parent),
-                "Restored" if undone else "Sorted"))
+            if recycled:
+                values = (Path(str(record.get("source", ""))).name, record.get("category", ""),
+                          f"Recycle Bin (was in {Path(str(record.get('source', ''))).parent})", "Recycled")
+            else:
+                where = Path(str(record.get("source" if undone else "destination", "")))
+                values = (Path(str(record.get("source", ""))).name, record.get("category", ""), str(where.parent),
+                          "Restored" if undone else "Sorted")
+            self.tree.insert("", tk.END, iid=str(index), values=values)
         self.tree.bind("<Double-1>", lambda event: self._reveal())
         buttons = ttk.Frame(self.body, style="Card.TFrame")
         buttons.pack(fill="x", pady=(12, 0))
         ttk.Button(buttons, text="Close", command=self.cancel).pack(side="right")
-        undo = ttk.Button(buttons, text="Undo this batch", command=lambda: (self.destroy(), on_undo(batch_id)))
+        undo = ttk.Button(buttons, text="Restore from Recycle Bin…" if recycled else "Undo this batch",
+                          command=lambda: (self.destroy(), on_undo(batch_id)))
         undo.pack(side="right", padx=(0, 8))
-        if kept == 0:
+        if kept == 0 and not recycled:
             undo.state(["disabled"])
         ttk.Button(buttons, text="Show file", command=self._reveal).pack(side="left")
         ttk.Button(buttons, text="Open folder", command=self._open).pack(side="left", padx=(8, 0))
@@ -229,6 +286,8 @@ class BatchDialog(Dialog):
         if not selection:
             return None
         record = self.records[int(selection[0])]
+        if record.get("event") == "recycle":
+            return Path(str(record.get("source", "")))  # shows the folder it was in
         return Path(str(record.get("source" if record.get("undone") else "destination", "")))
 
     def _reveal(self) -> None:
@@ -248,7 +307,7 @@ class ShortcutsDialog(Dialog):
         ttk.Label(self.body, text="Keyboard shortcuts", style="Section.TLabel").grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
         for index, (keys, action) in enumerate(SHORTCUTS, start=1):
-            ttk.Label(self.body, text=keys, style="Card.TLabel", font=(FONT, 10, "bold")).grid(
+            ttk.Label(self.body, text=keys, style="Card.TLabel", font=(FONT_SEMI, 10)).grid(
                 row=index, column=0, sticky="w", padx=(0, 24), pady=3)
             ttk.Label(self.body, text=action, style="CardMuted.TLabel").grid(row=index, column=1, sticky="w", pady=3)
         ttk.Button(self.body, text="Close", command=self.cancel).grid(

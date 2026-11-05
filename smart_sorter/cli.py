@@ -176,6 +176,14 @@ def build_parser() -> argparse.ArgumentParser:
     history.add_argument("--json", action="store_true", help="Print history as JSON")
     stats = subparsers.add_parser("stats", help="Show all-time sorting statistics")
     stats.add_argument("--json", action="store_true", help="Print statistics as JSON")
+    folders = subparsers.add_parser("folders", help="List look-alike folders (e.g. 'Action Plan' / 'Action Plans')")
+    folders.add_argument("--merge", action="store_true", help="Merge each group into its fullest folder (undoable)")
+    copies = subparsers.add_parser("copies", help="List numbered copy pile-ups (e.g. 'Report (1).docx', 'Report (2).docx')")
+    copies.add_argument("--stack", action="store_true",
+                        help="Keep the newest under the plain name and move the rest into 'Older versions' (undoable)")
+    find = subparsers.add_parser("find", help="Find where a file you sorted is now, by any name it has had")
+    find.add_argument("query", nargs="+", help="Words from the file name, folder or category")
+    find.add_argument("--limit", type=int, default=20, help="Number of matches to show")
     subparsers.add_parser("check", help="Check configuration, folders, roots, and Gemini availability")
     subparsers.add_parser("ui", help="Open the desktop interface")
     return parser
@@ -195,7 +203,8 @@ def _run_check(settings: Settings, config_path: Path) -> int:
     if settings.gemini.enabled:
         state = "ready" if os.environ.get("GEMINI_API_KEY") else "enabled, but GEMINI_API_KEY is not set"
         print(f"\nGemini: {state}  (model {settings.gemini.model})")
-        print(f"Gemini content subfolders: {'on' if settings.gemini.suggest_subfolder else 'off'}")
+        print(f"Gemini content subfolders: {'on' if settings.gemini.suggest_subfolder else 'off'}"
+              f"  (reuse look-alike folders: {'on' if settings.gemini.reuse_similar_folders else 'off'})")
     else:
         print("\nGemini: disabled")
     notify = settings.notifications
@@ -222,6 +231,60 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         return _run_check(settings, args.config)
+
+    if args.command == "folders":
+        groups = organizer.look_alike_folders()
+        if not groups:
+            print("No look-alike folders found.")
+            return 0
+        for group in groups:
+            others = ", ".join(f"{name} ({group.counts[name]})" for name in group.others)
+            print(f"{group.parent}\n  keep {group.keep} ({group.counts[group.keep]})  <-  {others}")
+        if not args.merge:
+            print("\nRun with --merge to fold each group into the folder marked 'keep'.")
+            return 0
+        batch_id, moved, removed = organizer.merge_folders(group.merge for group in groups)
+        print(f"\nMerged {len(groups)} group(s): {len(moved)} file(s) moved, {removed} empty folder(s) removed.")
+        if moved:
+            print(f"Undo with: undo --batch {batch_id}")
+        for failed, reason in organizer.last_failures:
+            print(f"WARNING: could not move {failed.source}: {reason}")
+        return 0 if not organizer.last_failures else 1
+
+    if args.command == "copies":
+        stacks = organizer.copy_stacks()
+        if not stacks:
+            print("No numbered copy pile-ups found.")
+            return 0
+        for stack in stacks:
+            print(f"{stack.folder}\n  {stack.plain_name}: {len(stack.members)} copies, newest {stack.newest.name}")
+        if not args.stack:
+            print("\nRun with --stack to keep the newest under the plain name and move the rest into 'Older versions'.")
+            return 0
+        batch_id, moved, _ = organizer.merge_folders((), stacks)
+        print(f"\nStacked {len(stacks)} pile-up(s): {len(moved)} file(s) moved.")
+        if moved:
+            print(f"Undo with: undo --batch {batch_id}")
+        for failed, reason in organizer.last_failures:
+            print(f"WARNING: could not move {failed.source}: {reason}")
+        return 0 if not organizer.last_failures else 1
+
+    if args.command == "find":
+        from .locate import build_index, refresh_state, search
+
+        matches = search(build_index(organizer.records()), " ".join(args.query), limit=max(1, args.limit))
+        if not matches:
+            print("Nothing in the history matches that.")
+            return 0
+        for trail in matches:
+            state = refresh_state(trail)
+            when = format_local_time(trail.timestamp) if trail.timestamp else ""
+            earlier = [name for name in trail.names if name != trail.name]
+            print(f"{trail.name}  [{state}]  {when}")
+            print(f"  now:  {trail.path}")
+            if earlier:
+                print(f"  was:  {', '.join(earlier[-3:])}")
+        return 0
 
     if args.command == "undo":
         batch_id, count, warnings = organizer.undo_batch(args.batch)

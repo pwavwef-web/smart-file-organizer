@@ -13,16 +13,28 @@ A Windows-friendly Python organizer that previews every decision before moving a
 
 ### Windows desktop app
 
-Run `release/SmartFileOrganizer-Setup-1.1.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+Run `release/SmartFileOrganizer-Setup-2.0.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
 
-The desktop app has six pages, reachable from the sidebar or `Ctrl+1`…`Ctrl+6`:
+New in 2.0:
 
-- **Sort plan**: pick a folder (or a quick pick), preview, then search, filter, sort and review the plan before organizing. Right-click a row to open it, show it in Explorer, change its category, drop it from the plan or tell the sorter to leave that kind of file alone. Moved rows stay visible with a ✓, and a banner offers **Undo** straight away.
-- **Activity**: every batch with local times, status (kept, undone, partly undone), search, CSV export, a per-batch file list, and undo for *any* batch, not just the last.
+- **Versions, not copies**: a re-downloaded document takes its name and the older one moves into an *Older versions* folder beside it, instead of piling up as `Report (1)`, `(2)`, `(3)`.
+- **Find anything** (`Ctrl+K`): search every file the app has moved, by any name it has had, see where it is now, open it or put it back.
+- **Teach it once**: *Always sort files like this here* turns a category correction into a rule.
+- **Tray icon**: closing the window keeps auto-tidy running in the notification area; right-click the icon to pause it for an hour, tidy now, find a file or quit.
+- **Smart names**: with Gemini on, `Screenshot 2026-11-04 191104.png` becomes `Screenshot 2026-11-04 191104 - API usage quotas.png`.
+
+The desktop app has eight pages, reachable from the sidebar or `Ctrl+1`…`Ctrl+8`:
+
+- **Sort plan**: pick a folder (or a quick pick), preview, then search, filter, sort and review the plan before organizing. Rows that would create a folder are marked `(new)`. Right-click a row to open it, show it in Explorer, change its category, drop it from the plan or tell the sorter to leave that kind of file alone. Moved rows stay visible with a ✓, and a banner offers **Undo** straight away.
+- **Activity**: every batch with local times, status (kept, undone, partly undone, in the Recycle Bin), search, CSV export, a per-batch file list, and undo for *any* sort batch, not just the last.
+- **Folders**: look-alike folders such as `Action Plan` / `Action Plans` or `Academic` / `Academics`, grouped with the fullest one marked *keep*, and pile-ups of numbered copies (`Menu.docx`, `Menu (1).docx`, `Menu (2).docx`). Pick a different name to keep, then tidy one group or all of them: folders are merged and the newest copy keeps the plain name while the rest move to *Older versions*. Each run is one undoable batch in Activity; clashing file names get a number and nothing is deleted except folders left empty. The sidebar shows how many are waiting.
 - **Insights**: all-time totals, top categories, the last six months, how files were recognized and the busiest folders.
+- **Storage** *(beta)*: scan whole drives to see what takes the space — a usage meter per drive and a folder tree you can open level by level — plus the **biggest files**, **duplicate copies** (one copy of each is always kept) and **old downloads** you haven't touched for months. Files you choose go to the **Windows Recycle Bin** after a confirmation, so they can be restored from there, and each clean-up is listed in Activity. Windows, program and app files, anything inside a project (`.git`, `node_modules` and the like), hidden files and online-only OneDrive files are never offered. Scans are read-only and run in the background; nothing is scanned until you press *Scan drives*.
 - **Rules**: add, edit and delete custom rules with validation, try a file to see where it would go, and browse the destination roots.
 - **Settings**: inbox folders, duplicate policy, review threshold, timing, ignore lists, notifications, Gemini, light/dark theme, auto-tidy and opening at sign-in. Saving validates first and keeps `config.json.bak`.
 - **About**: where everything is stored and a health check.
+
+The app has a glassy light and dark look with gentle motion — pages slide in, numbers count up — that follows Windows' *Animation effects* setting and can be switched off under Settings › App.
 
 Preview never moves files. **Auto-tidy** (sidebar pill or Settings) sorts new files in your inbox folders while the app is open. Press `F1` for every keyboard shortcut. See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
@@ -103,16 +115,24 @@ python -m smart_sorter --config config.sample.json scan --json
 python -m smart_sorter history --limit 5
 ```
 
+Find where a file went (by any name it has had), or stack old `(1)`/`(2)` pile-ups:
+
+```powershell
+python -m smart_sorter find luban workshop
+python -m smart_sorter copies
+python -m smart_sorter copies --stack
+```
+
 See [First run](#first-run) below for a fuller walkthrough, and [Always-on auto-sort](#always-on-auto-sort) to keep it running in the background.
 
 ## Safety model
 
 - `scan` and `watch` are preview-only by default.
 - Moving files requires the explicit `--apply` flag.
-- Name collisions become `name (1).ext`; existing files are never overwritten.
+- Existing files are never overwritten. A document arriving with the same name as a different one takes the name, and the older one moves into an `Older versions` folder beside it (one undo restores both). Photos, music, videos and generic names such as `download.jpg` become `name (1).ext` instead. Set `on_name_clash` to `number` to always number.
 - Byte-identical duplicates are detected by SHA-256 and handled by the `on_duplicate` policy instead of cluttering your folders.
 - Files already sitting in their correct destination are skipped, so the watcher never re-moves or churns sorted files.
-- No command deletes files.
+- Nothing is deleted outright. The only clean-up is on the Storage page, which sends files you pick to the Windows Recycle Bin after a confirmation, re-checks each file first, and never offers the last copy of a duplicate.
 - `undo` restores the most recent move batch.
 - Shortcuts and system files (`.lnk`, `.url`, `.ini`) are ignored.
 - Dotfiles are skipped by default, and `ignore_patterns` can exclude glob-style names such as `*.bak`.
@@ -182,16 +202,22 @@ python -m smart_sorter undo
 
 ## Always-on auto-sort
 
-To keep sorting automatically, register a logon task that runs the live watcher:
+Use the desktop app: in **Settings**, turn on **Auto-tidy** and **Open Smart File Organizer when I sign in to Windows**. The app starts minimized at sign-in and sorts new inbox files in the background, with no console window.
+
+Don't also run the CLI watcher (`watch --apply`) on the same inboxes, because both would try to move the same files. If you set up the older `SmartFileOrganizer-AutoSort` logon task, turn it off:
 
 ```powershell
-$py = (Get-Command python).Source
+Disable-ScheduledTask -TaskName SmartFileOrganizer-AutoSort
+```
+
+For a CLI-only setup without the app, register the task with `pythonw.exe` instead of `python.exe` so no console window opens:
+
+```powershell
+$py = Join-Path (Split-Path (python -c "import sys; print(sys.executable)")) "pythonw.exe"
 $action = New-ScheduledTaskAction -Execute $py -Argument "-m smart_sorter watch --apply" -WorkingDirectory (Get-Location).Path
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 Register-ScheduledTask -TaskName "SmartFileOrganizer-AutoSort" -Action $action -Trigger $trigger -Force
 ```
-
-Pause it any time with `Disable-ScheduledTask -TaskName SmartFileOrganizer-AutoSort`, or remove it with `Unregister-ScheduledTask`.
 
 ## Gemini setup (optional)
 
@@ -215,6 +241,15 @@ Gemini is currently configured as `gemini-3.6-flash`. Images or PDFs up to 12 MB
 ### Gemini content subfolders
 
 With `gemini.suggest_subfolder` set to `true`, Gemini names a short content subfolder for the file. This is most useful for screenshots: a terminal capture is filed under `Pictures\Screenshots\{yyyy}\Terminal`, a chat under `…\Chat`, a code capture under `…\Code`, and so on. Screenshots always stay in the Screenshots bucket — Gemini only names the subfolder, never re-buckets them. The label is sanitized to a single safe folder name (letters, numbers, spaces).
+
+Before a new subfolder is created, the sorter looks for one that already means the same thing (`gemini.reuse_similar_folders`, on by default):
+
+- Gemini is shown the subfolders that already exist in each category and asked to reuse an exact name when one fits.
+- Its answer is then matched against the folders on disk. Singular/plural (`Action Plan` / `Action Plans`, `Policy` / `Policies`), case and punctuation, spacing (`Course Work` / `Coursework`), filler words (`Academic Documents` / `Academic`) and a one-letter typo in longer names (`Organisation` / `Organization`) all count as the same folder. Different topics such as `Contract` / `Contact` or `Project Plan` / `Project Proposal` stay apart.
+- When several twins already exist, the file goes to the one holding the most files, so a split topic drifts back together.
+- Names chosen earlier in the same preview count too, so one preview never plans both `Action Plan` and `Action Plans`.
+
+The plan's *Why* column says which happened, e.g. `(existing folder: Action Plan, not a new 'Action Plans')`. Twins made before this existed can be merged on the **Folders** page or with `folders --merge`.
 
 ## Desktop notifications
 
@@ -252,6 +287,7 @@ Additional config knobs:
 - `undo --batch ID` restores one specific batch instead of the latest.
 - `stats` (or `stats --json`) prints all-time totals by category and by how files were recognized.
 - `scan --apply --cleanup-empty` removes empty subfolders left behind by a recursive scan.
+- `folders` lists look-alike folders in your sorted locations; `folders --merge` folds each group into its fullest folder as one batch you can undo with `undo --batch ID`.
 - `--version` prints the installed version.
 
 PDF text extraction is optional. Install `pypdf` if you want local PDF keyword matching before Gemini:

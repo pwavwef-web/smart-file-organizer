@@ -55,6 +55,7 @@ class AutoTidy:
         self.on_round = on_round
         self.lock = lock or threading.Lock()
         self.stop_event = threading.Event()
+        self.wake_event = threading.Event()  # "check now" without waiting for the interval
         self.thread: threading.Thread | None = None
         self.seen: dict[str, tuple[int, int]] = {}
         self.next_run = 0.0
@@ -67,11 +68,17 @@ class AutoTidy:
         if self.running:
             return
         self.stop_event.clear()
+        self.wake_event.clear()
         self.thread = threading.Thread(target=self._loop, name="auto-tidy", daemon=True)
         self.thread.start()
 
     def stop(self) -> None:
         self.stop_event.set()
+        self.wake_event.set()
+
+    def poke(self) -> None:
+        """Check the inbox folders now instead of at the next interval."""
+        self.wake_event.set()
 
     def seconds_until_next(self) -> int:
         return max(0, int(round(self.next_run - time.monotonic())))
@@ -110,4 +117,5 @@ class AutoTidy:
             if result.batch_id or result.error:
                 self.on_round(result)
             self.next_run = time.monotonic() + self.settings.scan_interval_seconds
-            self.stop_event.wait(self.settings.scan_interval_seconds)
+            self.wake_event.wait(self.settings.scan_interval_seconds)
+            self.wake_event.clear()

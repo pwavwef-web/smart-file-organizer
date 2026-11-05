@@ -111,6 +111,7 @@ class OrganizerTests(unittest.TestCase):
         destination_dir = self.library / "Documents" / "General"
         destination_dir.mkdir(parents=True)
         (destination_dir / "notes.txt").write_text("existing different content", encoding="utf-8")
+        self.organizer = Organizer(self._settings({**self.config, "on_name_clash": "number"}))
 
         moves = self.organizer.plan([first])
         self.assertEqual(moves[0].destination.name, "notes (1).txt")

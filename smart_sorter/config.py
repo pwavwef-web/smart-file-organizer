@@ -28,6 +28,10 @@ class GeminiSettings:
     send_document_text: bool
     suggest_subfolder: bool
     max_file_bytes: int
+    # File into an existing look-alike folder ("Action Plans") instead of a new twin.
+    reuse_similar_folders: bool = True
+    # Give generic names a short description: "Screenshot 2026-11-04 191104 - API usage quotas.png".
+    describe_generic_names: bool = True
 
 
 @dataclass(frozen=True)
@@ -56,9 +60,13 @@ class Settings:
     notifications: NotificationSettings
     rules: tuple[Rule, ...]
     cleanup_empty_folders: bool = False
+    # Same name, different content: "versions" keeps the newest under the plain
+    # name and moves older ones into "Older versions"; "number" adds (1), (2)…
+    on_name_clash: str = "versions"
 
 
 _DUPLICATE_POLICIES = {"version", "skip", "separate"}
+NAME_CLASH_POLICIES = ("versions", "number")
 DEFAULT_IGNORED_EXTENSIONS = (".crdownload", ".download", ".opdownload", ".part", ".partial", ".tmp")
 
 
@@ -91,6 +99,9 @@ def load_settings(path: Path) -> Settings:
     on_duplicate = str(raw.get("on_duplicate", "separate")).casefold()
     if on_duplicate not in _DUPLICATE_POLICIES:
         raise ValueError(f"on_duplicate must be one of {sorted(_DUPLICATE_POLICIES)}")
+    on_name_clash = str(raw.get("on_name_clash", "versions")).casefold()
+    if on_name_clash not in NAME_CLASH_POLICIES:
+        raise ValueError(f"on_name_clash must be one of {list(NAME_CLASH_POLICIES)}")
     minimum_confidence = max(0.0, min(1.0, float(raw.get("minimum_confidence", 0.0))))
     review_location = validate_template(
         str(raw.get("review_location", "{Library}\\Review\\{category}")),
@@ -143,6 +154,8 @@ def load_settings(path: Path) -> Settings:
             send_document_text=bool(gemini_raw.get("send_document_text", True)),
             suggest_subfolder=bool(gemini_raw.get("suggest_subfolder", False)),
             max_file_bytes=max(1, int(gemini_raw.get("max_file_bytes", 12_000_000))),
+            reuse_similar_folders=bool(gemini_raw.get("reuse_similar_folders", True)),
+            describe_generic_names=bool(gemini_raw.get("describe_generic_names", True)),
         ),
         notifications=NotificationSettings(
             enabled=bool(notifications_raw.get("enabled", True)),
@@ -150,4 +163,5 @@ def load_settings(path: Path) -> Settings:
         ),
         rules=tuple(sorted(rules, key=lambda rule: rule.priority, reverse=True)),
         cleanup_empty_folders=bool(raw.get("cleanup_empty_folders", False)),
+        on_name_clash=on_name_clash,
     )

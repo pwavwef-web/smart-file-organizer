@@ -120,3 +120,245 @@ def take_handoff(directory: Path) -> dict[str, object] | None:
     except OSError:
         pass
     return payload if isinstance(payload, dict) else None
+
+
+# ---------------------------------------------------------------- Recycle Bin
+# Everything here goes through the shell's own delete-to-bin path
+# (SHFileOperationW with FOF_ALLOWUNDO), so files land in the Recycle Bin and
+# can be restored from there. FOF_WANTNUKEWARNING makes Windows ask before it
+# would ever delete something outright (file too big for the bin, no bin).
+
+FO_DELETE = 3
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+FOF_WANTNUKEWARNING = 0x4000
+RECYCLE_FLAGS = FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI | FOF_WANTNUKEWARNING
+MAX_RECYCLE_PATH = 260  # SHFileOperationW does not take \\?\ paths
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+BITBUCKET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket"
+POLICY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+
+# Legacy DE_* codes SHFileOperationW returns (they are not GetLastError values).
+_SHELL_ERRORS = {
+    2: "the file was not found",
+    3: "the folder was not found",
+    5: "access was denied",
+    32: "the file is open in another program",
+    0x71: "the source and destination are the same file",
+    0x75: "the operation was cancelled",
+    0x78: "access was denied",
+    0x79: "the path is too deep",
+    0x7C: "the path is not valid",
+    0x81: "the name is too long",
+    0x85: "the file is too large for the Recycle Bin",
+    0x402: "an unknown error occurred",
+    0x10000: "an error occurred at the destination",
+}
+
+
+class RecycleError(OSError):
+    """A file could not be sent to the Recycle Bin (it is left where it was)."""
+
+
+def _shell_structs():
+    """ctypes layouts for SHFILEOPSTRUCTW / SHQUERYRBINFO (packed to 1 on 32-bit only)."""
+    import ctypes
+    from ctypes import wintypes
+
+    packed = ctypes.sizeof(ctypes.c_void_p) == 4
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        if packed:
+            _pack_ = 1
+            _layout_ = "ms"
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", ctypes.c_void_p),  # double-NUL-terminated list; pass a buffer address
+            ("pTo", ctypes.c_void_p),
+            ("fFlags", wintypes.WORD),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    class SHQUERYRBINFO(ctypes.Structure):
+        if packed:
+            _pack_ = 1
+            _layout_ = "ms"
+        _fields_ = [("cbSize", wintypes.DWORD), ("i64Size", ctypes.c_longlong), ("i64NumItems", ctypes.c_longlong)]
+
+    return SHFILEOPSTRUCTW, SHQUERYRBINFO
+
+
+_SHELL: dict[str, object] = {}
+
+
+def _shell() -> dict[str, object]:
+    """Load shell32 once with our own argtypes (a private WinDLL, not the shared one)."""
+    if not _SHELL:
+        import ctypes
+        from ctypes import wintypes
+
+        op_struct, bin_struct = _shell_structs()
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        operation = shell32.SHFileOperationW
+        operation.argtypes = [ctypes.POINTER(op_struct)]
+        operation.restype = ctypes.c_int
+        query = shell32.SHQueryRecycleBinW
+        query.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(bin_struct)]
+        query.restype = ctypes.c_long
+        _SHELL.update(op=operation, query=query, op_struct=op_struct, bin_struct=bin_struct)
+    return _SHELL
+
+
+def _is_cloud_file(info: os.stat_result) -> bool:
+    tag = getattr(info, "st_reparse_tag", 0)
+    return (tag & 0xFFFF0FFF) == 0x9000001A
+
+
+def recycle_path_problem(path: str) -> str | None:
+    """Why ``path`` can't safely go to the Recycle Bin, or None if it can."""
+    if not os.path.isabs(path) or os.path.splitdrive(path)[0] == "":
+        return "the path is not a full path"
+    if path.startswith("\\\\?\\") or path.startswith("\\\\.\\"):
+        return "the path uses a device prefix"
+    if len(path) >= MAX_RECYCLE_PATH:
+        return "the path is too long for the Recycle Bin"
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return "the file is gone"
+    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT and not _is_cloud_file(info):
+        return "it is a link, not a file"
+    if not os.path.isfile(path):
+        return "it is not a file"
+    return None
+
+
+def recycle(path: Path | str, *, hwnd: int = 0) -> None:
+    """Send one file to the Recycle Bin, or raise RecycleError and leave it be.
+
+    ``hwnd`` should be the app's top-level window, so any question Windows
+    still asks (e.g. "permanently delete?") stays on top of the app.
+    """
+    if os.name != "nt":
+        raise RecycleError("The Recycle Bin is only available on Windows")
+    import ctypes
+
+    full = str(path)
+    problem = recycle_path_problem(full)
+    if problem:
+        raise RecycleError(f"Not recycled: {problem}")
+    shell = _shell()
+    buffer = ctypes.create_unicode_buffer(full + "\0")  # the buffer adds the second NUL
+    operation = shell["op_struct"]()  # type: ignore[operator]
+    operation.hwnd = hwnd or None
+    operation.wFunc = FO_DELETE
+    operation.pFrom = ctypes.addressof(buffer)
+    operation.pTo = None
+    operation.fFlags = RECYCLE_FLAGS
+    result = shell["op"](ctypes.byref(operation))  # type: ignore[operator]
+    if result:
+        raise RecycleError(f"Not recycled: {_SHELL_ERRORS.get(result, f'shell error 0x{result:X}')}")
+    if operation.fAnyOperationsAborted:
+        raise RecycleError("Not recycled: the delete was cancelled")
+    if os.path.lexists(full):
+        raise RecycleError("Not recycled: Windows left the file in place")
+
+
+def recycle_bin_info(root: str) -> tuple[int, int] | None:
+    """(bytes, items) the Recycle Bin holds for the drive at ``root``."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    try:
+        shell = _shell()
+        info = shell["bin_struct"]()  # type: ignore[operator]
+        info.cbSize = ctypes.sizeof(info)
+        if shell["query"](root, ctypes.byref(info)) != 0:  # type: ignore[operator]
+            return None
+        return int(info.i64Size), int(info.i64NumItems)
+    except (OSError, AttributeError):
+        return None
+
+
+def volume_guid(root: str) -> str | None:
+    """The "{GUID}" of the volume mounted at ``root`` (e.g. "C:\\")."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(64)
+    mount = root if root.endswith("\\") else root + "\\"
+    try:
+        ok = ctypes.windll.kernel32.GetVolumeNameForVolumeMountPointW(mount, buffer, 64)  # type: ignore[attr-defined]
+    except (OSError, AttributeError):
+        return None
+    if not ok:
+        return None
+    name = buffer.value  # \\?\Volume{GUID}\
+    start, end = name.find("{"), name.find("}")
+    return name[start:end + 1] if start >= 0 and end > start else None
+
+
+def recycle_bin_policy(root: str) -> tuple[bool, int | None]:
+    """(deletes skip the bin, max bin size in bytes or None) for one drive.
+
+    Reads the per-volume BitBucket settings and the "don't move files to the
+    Recycle Bin" policy. Missing keys mean Windows' defaults.
+    """
+    if os.name != "nt":
+        return True, None
+    import winreg
+
+    def read(hive: int, key: str, value: str) -> int | None:
+        try:
+            with winreg.OpenKey(hive, key) as handle:
+                data, _ = winreg.QueryValueEx(handle, value)
+            return int(data)
+        except (OSError, TypeError, ValueError):
+            return None
+
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        if read(hive, POLICY_KEY, "NoRecycleFiles") == 1:
+            return True, None
+    nuke = False
+    capacity: int | None = None
+    guid = volume_guid(root)
+    if guid:
+        key = rf"{BITBUCKET_KEY}\Volume\{guid}"
+        nuke = read(winreg.HKEY_CURRENT_USER, key, "NukeOnDelete") == 1
+        megabytes = read(winreg.HKEY_CURRENT_USER, key, "MaxCapacity")
+        if megabytes:
+            capacity = megabytes * 1024 * 1024
+    return nuke, capacity
+
+
+class com_apartment:
+    """``with com_apartment():`` — COM set up for the shell on a worker thread."""
+
+    def __enter__(self) -> "com_apartment":
+        self.owned = False
+        if os.name == "nt":
+            import ctypes
+
+            try:
+                result = ctypes.windll.ole32.CoInitializeEx(None, 0x2 | 0x4)  # type: ignore[attr-defined]
+                self.owned = result in (0, 1)  # S_OK / S_FALSE; RPC_E_CHANGED_MODE leaves it alone
+            except (OSError, AttributeError):
+                pass
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.owned:
+            import ctypes
+
+            ctypes.windll.ole32.CoUninitialize()  # type: ignore[attr-defined]
+
+
+def open_recycle_bin() -> None:
+    subprocess.Popen(["explorer.exe", "shell:RecycleBinFolder"])

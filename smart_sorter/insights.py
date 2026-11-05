@@ -52,7 +52,8 @@ def _month_keys(now: datetime, count: int) -> list[str]:
 def summarize(records: Iterable[dict[str, object]], *, months: int = 6, now: datetime | None = None) -> Insights:
     records = list(records)
     undone = {record.get("operation_id") for record in records if record.get("event") == "undo"}
-    moves = [record for record in records if record.get("event") == "move"]
+    # An older version stepping aside isn't a newly organized file.
+    moves = [record for record in records if record.get("event") == "move" and record.get("role") != "older-version"]
     kept = [record for record in moves if record.get("operation_id") not in undone]
     result = Insights(
         files_moved=len(moves),

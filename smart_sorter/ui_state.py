@@ -23,6 +23,12 @@ class UIState:
     age_unit: str = "seconds"
     sort_column: str = ""
     sort_descending: bool = False
+    animations: bool = True
+    storage_drives: list[str] = field(default_factory=list)  # drive letters to scan; empty = all fixed drives
+    storage_tab: str = "overview"
+    storage_months: str = "6"
+    close_to_tray: bool = True   # closing the window keeps the app (and auto-tidy) in the notification area
+    tray_hint_shown: bool = False
 
     def remember_folder(self, folder: str) -> None:
         cleaned = folder.strip()

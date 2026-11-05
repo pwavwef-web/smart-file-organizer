@@ -446,7 +446,8 @@ class FormattingTests(unittest.TestCase):
     def test_format_size_and_age_to_seconds(self) -> None:
         cases = {
             None: "", 0: "0 B", 1023: "1023 B", 1024: "1.0 KB", 1536: "1.5 KB",
-            5 * 1024**2: "5.0 MB", 3 * 1024**3: "3.0 GB", 2 * 1024**4: "2048.0 GB",
+            5 * 1024**2: "5.0 MB", 3 * 1024**3: "3.0 GB", 2 * 1024**4: "2.0 TB",
+            5000 * 1024**4: "5000.0 TB",
         }
         for size, expected in cases.items():
             self.assertEqual(format_size(size), expected, size)

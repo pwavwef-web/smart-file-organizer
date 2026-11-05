@@ -13,8 +13,9 @@ from typing import Any, Callable, Iterable
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, config_store, notifier, winshell
+from . import __version__, config_store, learn, locate, notifier, winshell
 from .config import Settings, load_settings
+from .folder_match import FolderGroup
 from .formatting import (
     AGE_UNITS,
     LARGE_FILE_BYTES,
@@ -29,10 +30,27 @@ from .formatting import (
 from .insights import summarize
 from .models import PlannedMove
 from .organizer import Organizer, ScanCancelled
+from .tray import SEPARATOR, SESSION_END, MenuItem, TrayIcon
 from .ui_dialogs import BatchDialog, CategoryDialog, RuleDialog, ShortcutsDialog
+from .ui_find import FindDialog
+from .ui_glass import mix, style_window
+from .ui_motion import Motion, ease_out_cubic, ease_out_quint
+from .ui_sidebar import Sidebar
 from .ui_state import load_state, save_state, state_path
-from .ui_theme import FONT, SYMBOL_FONT, apply_styles, palette
-from .ui_widgets import Painter, ScrollableFrame, Toast, Tooltip, draw_columns, draw_folder, draw_hbars
+from .ui_storage import StoragePage
+from .ui_theme import FONT, apply_styles, icon, mono_font, palette
+from .ui_widgets import (
+    EmptyState,
+    Painter,
+    ScrollableFrame,
+    ShimmerBar,
+    StatTile,
+    Toast,
+    Tooltip,
+    draw_columns,
+    draw_hbars,
+)
+from .versions import CopyStack, modified as versions_modified
 from .watcher import AutoTidy, TidyRound
 
 
@@ -58,13 +76,15 @@ class ApplyResult:
     cleaned: int = 0
 
 
-PAGES: tuple[tuple[str, str, str], ...] = (
-    ("plan", "Sort plan", "▤"),
-    ("activity", "Activity", "↻"),
-    ("insights", "Insights", "▥"),
-    ("rules", "Rules", "⚑"),
-    ("settings", "Settings", "⚙"),
-    ("about", "About", "ⓘ"),
+PAGES: tuple[tuple[str, str, str], ...] = (  # key, title, icon name (see ui_theme.ICONS)
+    ("plan", "Sort plan", "plan"),
+    ("activity", "Activity", "activity"),
+    ("folders", "Folders", "folders"),
+    ("insights", "Insights", "insights"),
+    ("storage", "Storage", "storage"),
+    ("rules", "Rules", "rules"),
+    ("settings", "Settings", "settings"),
+    ("about", "About", "about"),
 )
 ALL_CATEGORIES = "All categories"
 VIEW_ALL = "All rows"
@@ -156,13 +176,15 @@ def shorten_path(value: str, limit: int = 84) -> str:
     return f"{value[:keep]}…{value[-(limit - 1 - keep):]}"
 
 
-class SmartSorterApp:
+class SmartSorterApp(StoragePage):
     def __init__(self, root: tk.Tk, config_path: Path, *, handoff_dir: Path | None = None,
-                 start_folder: str | None = None, background: bool = False) -> None:
+                 start_folder: str | None = None, background: bool = False, tray: bool = False) -> None:
         self.root = root
         self.root.title("Smart File Organizer")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.protocol("WM_SAVE_YOURSELF", lambda: self._save_ui_state())  # Windows sign-out
+        # Windows sign-out, or an installer closing the app to upgrade it.
+        self.root.protocol("WM_SAVE_YOURSELF", self._session_ending)
+        self.session_ending = False
         self.config_path = config_path
         self.state_file = state_path(Path(config_path).expanduser().resolve())
         self.ui_state = load_state(self.state_file)
@@ -172,6 +194,9 @@ class SmartSorterApp:
         self.style = ttk.Style(self.root)
         apply_styles(self.style, self.colors, self.scale)
         self.root.configure(background=self.colors["bg"])
+        self.motion = Motion(self.root, enabled=self.ui_state.animations)
+        self.mono = mono_font(self.root)
+        self.tiles: list[StatTile] = []
         self._place_window()
 
         self.handoff_dir = handoff_dir
@@ -179,6 +204,7 @@ class SmartSorterApp:
         self.moves_by_iid: dict[str, PlannedMove] = {}
         self.row_state: dict[str, str] = {}
         self.row_error: dict[str, str] = {}
+        self.new_folder_rows: set[str] = set()  # pending rows whose destination folder isn't there yet
         self.row_order: list[str] = []
         self.meta: dict[Path, tuple[int | None, float | None]] = {}
         self.preview_moves: list[PlannedMove] = []
@@ -204,12 +230,27 @@ class SmartSorterApp:
         self.tick_count = 0
         self.tick_id: str | None = None
         self.search_job: str | None = None
-        self.nav_items: dict[str, tuple[tk.Frame, tk.Label, tk.Label]] = {}
+        self.folders_job: str | None = None
+        self.fade_job: str | None = None
+        self.closing = False
+        self.folder_groups: list[FolderGroup] = []
+        self.folder_rows: dict[str, tuple[int, str]] = {}
+        self.folder_keep_choice: dict[str, str] = {}
         self.pages: dict[str, ttk.Frame] = {}
         self.chart_canvases: list[tuple[tk.Canvas, Callable[[tk.Canvas], None]]] = []
         self.inbox_items: list[str] = []
         self.rules_raw: list[dict[str, Any]] = []
         self.explained: PlannedMove | None = None
+        self.tray: TrayIcon | None = None
+        self.tray_job: str | None = None
+        self.tray_menu_state: tuple[object, ...] = ()
+        self.find_dialog: FindDialog | None = None
+        self.find_cache: tuple[tuple[int, int], list[locate.Trail]] | None = None
+        self.copy_stacks: list[CopyStack] = []
+        self.copy_rows: dict[str, int] = {}
+        self.paused_until = 0.0  # auto-tidy paused from the tray until this time
+        self.topmost_job: str | None = None
+        self._init_storage()
 
         self.config_var = tk.StringVar(value=str(config_path))
         self.folder_var = tk.StringVar()
@@ -236,6 +277,8 @@ class SmartSorterApp:
         self.auto_tidy_var = tk.BooleanVar(value=False)
         self.startup_var = tk.BooleanVar(value=winshell.startup_enabled())
         self.details_var = tk.BooleanVar(value=self.ui_state.show_details)
+        self.animations_var = tk.BooleanVar(value=self.ui_state.animations)
+        self.tray_var = tk.BooleanVar(value=self.ui_state.close_to_tray)
         self.filters_open = False
         self.sort_column = self.ui_state.sort_column
         self.sort_descending = self.ui_state.sort_descending
@@ -259,10 +302,18 @@ class SmartSorterApp:
             self._set_auto_tidy(True, confirm=False)
         self.tick_id = self.root.after(500, self._tick)
         self.root.bind("<Destroy>", lambda event: self._cancel_timers() if event.widget is self.root else None, add="+")
+        if tray:
+            self._start_tray()
         if start_folder:
             self.root.after(250, lambda: self.open_folder_request(start_folder))
         if background:
-            self.root.after(50, self.root.iconify)
+            # Signed in to Windows: wait quietly in the notification area (or the taskbar).
+            self.root.after(50, self.root.withdraw if self.tray is not None else self.root.iconify)
+        elif self.motion.enabled:
+            self.root.attributes("-alpha", 0.0)  # fade in once the first frame is painted
+            self.fade_job = self.root.after(40, lambda: self.motion.tween(
+                "window", 420, lambda t: self.root.attributes("-alpha", t), ease=ease_out_cubic))
+        self._style_chrome()
 
     # ------------------------------------------------------------------ window
     def px(self, value: float) -> int:
@@ -310,10 +361,11 @@ class SmartSorterApp:
 
     def _save_ui_state(self) -> None:
         try:
-            zoomed = self.root.state() == "zoomed"
-            if not zoomed and self.root.state() == "normal":
-                self.ui_state.geometry = self.root.geometry()
-            self.ui_state.zoomed = zoomed
+            state = self.root.state()
+            if state in ("normal", "zoomed"):  # not while hidden in the tray or minimized
+                if state == "normal":
+                    self.ui_state.geometry = self.root.geometry()
+                self.ui_state.zoomed = state == "zoomed"
         except tk.TclError:
             pass
         self.ui_state.page = self.current_page
@@ -322,7 +374,7 @@ class SmartSorterApp:
         self.ui_state.show_details = bool(self.details_var.get())
         self.ui_state.sort_column = self.sort_column
         self.ui_state.sort_descending = self.sort_descending
-        self.ui_state.auto_tidy = self.auto_tidy is not None and self.auto_tidy.running
+        self.ui_state.auto_tidy = (self.auto_tidy is not None and self.auto_tidy.running) or self.paused_until > 0
         save_state(self.state_file, self.ui_state)
 
     def _label(self, parent: tk.Misc, *, bg: str = "card", fg: str = "ink", **options: Any) -> tk.Label:
@@ -332,8 +384,33 @@ class SmartSorterApp:
     def _tip(self, widget: tk.Misc, text: str | Callable[[], str]) -> None:
         Tooltip(widget, text, lambda: self.colors)
 
-    def _card(self, parent: tk.Misc, padding: int | tuple[int, ...] = 14) -> ttk.Frame:
-        return ttk.Frame(parent, style="Card.TFrame", padding=padding)
+    def _card(self, parent: tk.Misc, padding: int | tuple[int, ...] | None = None) -> ttk.Frame:
+        """A frosted panel. Its rounded edge and shadow live in the frame's
+        border, so the padding grows by that margin."""
+        values = (self.px(16),) if padding is None else (padding if isinstance(padding, tuple) else (padding,))
+        if len(values) == 1:
+            left = top = right = bottom = values[0]
+        elif len(values) == 2:
+            left, top = values
+            right, bottom = values
+        else:
+            left, top, right, bottom = values[:4]
+        return ttk.Frame(parent, style="Panel.TFrame", padding=(left + self.px(5), top + self.px(2),
+                                                                 right + self.px(5), bottom + self.px(8)))
+
+    def _tile(self, parent: tk.Misc, title: str, variable: tk.StringVar, icon_name: str, tint: str,
+              tip: str = "") -> StatTile:
+        tile = StatTile(parent, title=title, variable=variable, icon_name=icon_name, tint=tint,
+                        colors=lambda: self.colors, motion=self.motion, scale=self.scale)
+        if tip:
+            self._tip(tile.canvas, tip)
+        self.tiles.append(tile)
+        return tile
+
+    def _style_chrome(self) -> None:
+        """Match the Windows title bar to the theme."""
+        style_window(self.root, dark=self.colors["mode"] == "dark", caption=self.colors["caption"],
+                     text=self.colors["ink"], corners=False)
 
     def _page_header(self, page: ttk.Frame, title: str, subtitle: str) -> ttk.Frame:
         header = ttk.Frame(page)
@@ -352,108 +429,47 @@ class SmartSorterApp:
         self.content.grid(row=0, column=1, sticky="nsew")
         self.content.columnconfigure(0, weight=1)
         self.content.rowconfigure(0, weight=1)
-        holder = ttk.Frame(self.content)
-        holder.grid(row=0, column=0, sticky="nsew")
-        holder.columnconfigure(0, weight=1)
-        holder.rowconfigure(0, weight=1)
+        self.holder = ttk.Frame(self.content)
+        self.holder.grid(row=0, column=0, sticky="nsew")
         for key, _, _ in PAGES:
-            page = ttk.Frame(holder, padding=(self.px(20), self.px(12), self.px(20), self.px(4)))
-            page.grid(row=0, column=0, sticky="nsew")
+            # Pages are placed rather than gridded so they can slide in.
+            page = ttk.Frame(self.holder, padding=(self.px(22), self.px(10), self.px(22), self.px(2)))
             page.columnconfigure(0, weight=1)
             self.pages[key] = page
         self._build_plan_page(self.pages["plan"])
         self._build_activity_page(self.pages["activity"])
+        self._build_folders_page(self.pages["folders"])
         self._build_insights_page(self.pages["insights"])
+        self._build_storage_page(self.pages["storage"])
         self._build_rules_page(self.pages["rules"])
         self._build_settings_page(self.pages["settings"])
         self._build_about_page(self.pages["about"])
         self._build_footer()
-        self.toast = Toast(self.content, self.paint, self.scale)
+        self.toast = Toast(self.content, self.paint, self.scale, self.motion)
 
     def _build_sidebar(self) -> None:
-        px = self.px
-        sidebar = self.paint(tk.Frame(self.root, width=px(200)), background="sidebar")
-        sidebar.grid(row=0, column=0, sticky="nsew")
-        sidebar.grid_propagate(False)
-        sidebar.pack_propagate(False)
-        self.sidebar = sidebar
-        brand = self.paint(tk.Frame(sidebar), background="sidebar")
-        brand.pack(anchor="w", padx=px(16), pady=(px(20), 0))
-        self._label(brand, text="✦", font=(SYMBOL_FONT, 15), bg="sidebar", fg="spark").pack(side="left", padx=(0, px(6)))
-        self._label(brand, text="tidy days", font=(FONT, 17, "bold"), bg="sidebar", fg="sidebar_ink").pack(side="left")
-        self._label(sidebar, text=f"SMART FILE ORGANIZER · v{__version__}", font=(FONT, 7, "bold"),
-                    bg="sidebar", fg="sidebar_muted").pack(anchor="w", padx=px(20), pady=(0, px(14)))
-        for index, (key, title, glyph) in enumerate(PAGES, start=1):
-            row = tk.Frame(sidebar, cursor="hand2")
-            row.pack(fill="x", padx=px(10), pady=px(1))
-            icon = tk.Label(row, text=glyph, font=(SYMBOL_FONT, 12), width=2, cursor="hand2")
-            icon.pack(side="left", padx=(px(8), px(4)), pady=px(5))
-            text = tk.Label(row, text=title, font=(FONT, 11), anchor="w", cursor="hand2")
-            text.pack(side="left", fill="x", expand=True)
-            for widget in (row, icon, text):
-                widget.bind("<Button-1>", lambda event, page=key: self._show_page(page))
-                widget.bind("<Enter>", lambda event, page=key: self._hover_nav(page, True))
-                widget.bind("<Leave>", lambda event, page=key: self._hover_nav(page, False))
-            self._tip(row, f"Ctrl+{index}")
-            self.nav_items[key] = (row, icon, text)
-
-        pill = self._label(sidebar, textvariable=self.auto_pill_var, font=(FONT, 9, "bold"), bg="card",
-                           fg="sidebar_ink", padx=px(10), pady=px(6), cursor="hand2", anchor="w")
-        pill.pack(fill="x", padx=px(14), pady=(px(14), 0))
-        pill.bind("<Button-1>", lambda event: self._set_auto_tidy(not (self.auto_tidy and self.auto_tidy.running)))
-        self._tip(pill, "Click to switch auto-tidy on or off. While on, new files in your inbox folders are "
-                        "sorted automatically every few seconds.")
-        self.auto_pill = pill
-        self.auto_detail = self._label(sidebar, text="", font=(FONT, 8), bg="sidebar", fg="sidebar_muted",
-                                       wraplength=px(165), justify="left")
-        self.auto_detail.pack(anchor="w", padx=px(18), pady=(px(3), 0))
-
-        bottom = self.paint(tk.Frame(sidebar), background="sidebar")
-        bottom.pack(side="bottom", fill="x", padx=px(14), pady=(px(6), px(14)))
-        self.theme_button = ttk.Button(bottom, command=self.toggle_theme)
-        self.theme_button.pack(fill="x", pady=(0, px(6)))
-        self._tip(self.theme_button, "Ctrl+T")
-        ttk.Button(bottom, text="Close app", command=self.close).pack(fill="x")
-        self.folder_art = self.paint(tk.Canvas(sidebar, width=px(118), height=px(116), highlightthickness=0),
-                                     background="sidebar")
-        self.folder_art.pack(side="bottom", pady=(0, px(4)))
-        self._refresh_theme_button()
-        self._draw_art()
-
-    def _hover_nav(self, page: str, inside: bool) -> None:
-        if page == self.current_page:
-            return
-        color = self.colors["nav_hover"] if inside else self.colors["sidebar"]
-        for widget in self.nav_items[page]:
-            widget.configure(background=color)
-
-    def _highlight_nav(self) -> None:
-        for key, widgets in self.nav_items.items():
-            active = key == self.current_page
-            background = self.colors["nav_active"] if active else self.colors["sidebar"]
-            for widget in widgets:
-                widget.configure(background=background)
-            widgets[1].configure(foreground=self.colors["accent"] if active else self.colors["sidebar_muted"])
-            widgets[2].configure(foreground=self.colors["sidebar_ink"],
-                                 font=(FONT, 11, "bold") if active else (FONT, 11))
-
-    def _draw_art(self) -> None:
-        draw_folder(self.folder_art, self.colors, scale=0.68 * self.scale)
+        self.sidebar = Sidebar(
+            self.root, pages=PAGES, scale=self.scale, colors=self.colors, motion=self.motion,
+            theme=self.theme_var.get(), on_page=self._show_page,
+            on_auto=lambda: self._set_auto_tidy(not (self.auto_tidy and self.auto_tidy.running)),
+            on_theme=self.set_theme, on_close=self.quit_app, on_find=self.open_find)
+        self.sidebar.grid(row=0, column=0, sticky="nsew")
+        self.sidebar.set_tag("storage", "BETA")
 
     def _build_footer(self) -> None:
         px = self.px
-        footer = ttk.Frame(self.content, padding=(px(20), px(2), px(20), px(10)))
+        footer = ttk.Frame(self.content, padding=(px(22), px(2), px(22), px(10)))
         footer.grid(row=1, column=0, sticky="ew")
         footer.columnconfigure(1, weight=1)
         ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel").grid(row=0, column=0, sticky="w")
         meta = ttk.Frame(footer)
         meta.grid(row=0, column=1, sticky="e", padx=(px(12), 0))
-        ttk.Label(meta, textvariable=self.last_scan_var, style="Muted.TLabel", font=(FONT, 8)).pack(anchor="e")
-        ttk.Label(meta, textvariable=self.gemini_var, style="Muted.TLabel", font=(FONT, 8)).pack(anchor="e")
-        self.progress = ttk.Progressbar(footer, mode="indeterminate", length=px(150))
+        ttk.Label(meta, textvariable=self.last_scan_var, style="Hint.TLabel").pack(anchor="e")
+        ttk.Label(meta, textvariable=self.gemini_var, style="Hint.TLabel").pack(anchor="e")
+        self.progress = ShimmerBar(footer, colors=lambda: self.colors, scale=self.scale, length=150)
         self.progress.grid(row=0, column=2, padx=(px(12), 0))
         self.progress.grid_remove()
-        self.cancel_button = ttk.Button(footer, text="Cancel", style="Small.TButton", command=self.cancel_task)
+        self.cancel_button = ttk.Button(footer, text="Cancel", style="Bg.Small.TButton", command=self.cancel_task)
         self.cancel_button.grid(row=0, column=3, padx=(px(8), 0))
         self.cancel_button.grid_remove()
         self._tip(self.cancel_button, "Stop the scan (Esc)")
@@ -464,45 +480,43 @@ class SmartSorterApp:
         page.rowconfigure(4, weight=1)
         header = self._page_header(page, "Make space for good things.",
                                    "Preview first, organize what you like, undo anything.")
-        hint = ttk.Label(header, text="F1  shortcuts", style="Muted.TLabel", font=(FONT, 8), cursor="hand2")
-        hint.grid(row=0, column=1, sticky="ne")
+        hint = ttk.Label(header, text="F1 · Shortcuts", style="Hint.TLabel", cursor="hand2")
+        hint.grid(row=0, column=1, sticky="ne", pady=(px(6), 0))
         hint.bind("<Button-1>", lambda event: self.show_shortcuts())
 
-        self.welcome = self.paint(tk.Frame(page, padx=px(14), pady=px(6)), background="stat4")
+        self.welcome = self._card(page, padding=(px(14), px(6)))
         self.welcome.grid(row=1, column=0, sticky="ew", pady=(px(8), 0))
-        self.welcome.columnconfigure(0, weight=1)
+        self.welcome.columnconfigure(1, weight=1)
+        glyph, family = icon("spark")
+        self._label(self.welcome, text=glyph, font=(family, 14), fg="accent").grid(row=0, column=0, padx=(0, px(10)))
         welcome_text = self._label(
-            self.welcome, bg="stat4", fg="stat_ink", justify="left", anchor="w", font=(FONT, 9),
-            text="Welcome!  1 · Pick a folder (or leave it blank for all your inboxes) and press Preview.   "
-                 "2 · Check where each file would go — right-click a row to change it.   "
-                 "3 · Organize. Every batch can be undone from Activity.")
-        welcome_text.grid(row=0, column=0, sticky="ew")
+            self.welcome, fg="ink", justify="left", anchor="w", font=(FONT, 9),
+            text="Welcome! Pick a folder — or leave it blank for all your inboxes — and press Preview. "
+                 "Check where each file would go (right-click a row to change it), then Organize. "
+                 "Every batch can be undone from Activity.")
+        welcome_text.grid(row=0, column=1, sticky="ew")
         self.welcome.bind("<Configure>", lambda event: welcome_text.configure(
-            wraplength=max(px(200), event.width - px(160))))
+            wraplength=max(px(200), event.width - px(190))))
         ttk.Button(self.welcome, text="Got it", style="Small.TButton", command=self._dismiss_welcome).grid(
-            row=0, column=1, padx=(px(10), 0))
+            row=0, column=2, padx=(px(10), 0))
         if self.ui_state.welcomed:
             self.welcome.grid_remove()
 
         stats = ttk.Frame(page)
-        stats.grid(row=2, column=0, sticky="ew", pady=px(8))
-        for index, (title, variable, color, tip) in enumerate((
-                ("FILES IN PLAN", self.file_count_var, "stat1", "Files the preview found something to do with"),
-                ("CATEGORIES", self.category_count_var, "stat2", "Different kinds of files in the plan"),
-                ("SELECTED", self.selected_count_var, "stat3", "Rows that Organize will move"),
-                ("SIZE SELECTED", self.selected_size_var, "stat4", "Total size of the selected files"))):
+        stats.grid(row=2, column=0, sticky="ew", pady=(px(10), px(2)))
+        for index, (title, variable, tint, icon_name, tip) in enumerate((
+                ("Files in plan", self.file_count_var, "stat1", "files", "Files the preview found something to do with"),
+                ("Categories", self.category_count_var, "stat2", "tag", "Different kinds of files in the plan"),
+                ("Selected", self.selected_count_var, "stat3", "selected", "Rows that Organize will move"),
+                ("Size selected", self.selected_size_var, "stat4", "size", "Total size of the selected files"))):
             stats.columnconfigure(index, weight=1, uniform="stat")
-            card = self.paint(tk.Frame(stats, padx=px(12), pady=px(1)), background=color)
-            card.grid(row=0, column=index, sticky="ew", padx=(0 if index == 0 else px(10), 0))
-            self._label(card, text=title, bg=color, fg="stat_label", font=(FONT, 8, "bold")).pack(side="left")
-            self._label(card, textvariable=variable, bg=color, fg="stat_ink", font=(FONT, 16, "bold")).pack(
-                side="right", padx=(px(8), 0))
-            self._tip(card, tip)
+            self._tile(stats, title, variable, icon_name, tint, tip).grid(
+                row=0, column=index, sticky="ew", padx=(0 if index == 0 else px(4), 0))
 
         source = self._card(page, padding=(px(14), px(8)))
-        source.grid(row=3, column=0, sticky="ew", pady=(0, px(8)))
+        source.grid(row=3, column=0, sticky="ew", pady=(0, px(2)))
         source.columnconfigure(0, weight=1)
-        ttk.Label(source, text="01   Choose a corner to tidy", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        self._section_title(source, "01", "Choose a corner to tidy").grid(row=0, column=0, sticky="w")
         self.chips = ttk.Frame(source, style="Card.TFrame")
         self.chips.grid(row=0, column=1, columnspan=4, sticky="e")
 
@@ -545,15 +559,15 @@ class SmartSorterApp:
         reset.bind("<Button-1>", lambda event: self._reset_filters())
         self.filters.grid_remove()
 
-        plan = self._card(page, padding=px(12))
+        plan = self._card(page, padding=(px(14), px(10)))
         plan.grid(row=4, column=0, sticky="nsew")
         plan.columnconfigure(0, weight=1)
         plan.rowconfigure(1, weight=1)
         toolbar = ttk.Frame(plan, style="Card.TFrame")
         toolbar.grid(row=0, column=0, sticky="ew", pady=(0, px(8)))
         toolbar.columnconfigure(1, weight=1)
-        ttk.Label(toolbar, text="02   Your plan", style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(toolbar, text="Search", style="CardMuted.TLabel").grid(row=0, column=2, padx=(0, px(6)))
+        self._section_title(toolbar, "02", "Your plan").grid(row=0, column=0, sticky="w")
+        self._search_icon(toolbar).grid(row=0, column=2, padx=(0, px(6)))
         self.search_entry = ttk.Entry(toolbar, textvariable=self.search_var, width=16)
         self.search_entry.grid(row=0, column=3)
         self._tip(self.search_entry, "Filter rows by name, category, folder or reason (Ctrl+F, Esc clears)")
@@ -581,7 +595,8 @@ class SmartSorterApp:
         self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="extended", height=3)
         self.tree.grid(row=0, column=0, sticky="nsew")
         for key, title_text, width in PLAN_COLUMNS:
-            self.tree.heading(key, text=title_text, command=lambda column=key: self._sort_by(column))
+            self.tree.heading(key, text=title_text, anchor="e" if key in ("size", "confidence") else "w",
+                              command=lambda column=key: self._sort_by(column))
             self.tree.column(key, width=px(width), minwidth=px(50), stretch=False,
                              anchor="e" if key in ("size", "confidence") else "w")
         self._refresh_headings()
@@ -595,8 +610,8 @@ class SmartSorterApp:
         xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.tree.xview)
         xscroll.grid(row=1, column=0, sticky="ew")
         self.tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
-        self.empty_label = self._label(
-            table, font=(FONT, 11), fg="faint", justify="center",
+        self.empty_label = EmptyState(
+            table, self.paint, icon_name="folders", scale=self.scale,
             text="A fresh start is a click away.\nPreview a folder to see where everything belongs.")
         self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
 
@@ -609,7 +624,8 @@ class SmartSorterApp:
         for index, key in enumerate(("Path", "Why"), start=1):
             self._label(self.details, text=key, fg="muted", font=(FONT, 8, "bold"), width=5, anchor="w").grid(
                 row=index, column=0, sticky="nw")
-            value = self._label(self.details, text="", fg="ink", font=(FONT, 8), anchor="w", justify="left")
+            value = self._label(self.details, text="", fg="ink", anchor="w", justify="left",
+                                font=(self.mono, 8) if key == "Path" else (FONT, 8))
             value.grid(row=index, column=1, sticky="ew")
             self.detail_values[key] = value
         self.details.bind("<Configure>", lambda event: [label.configure(wraplength=max(px(200), event.width - px(60)))
@@ -620,7 +636,7 @@ class SmartSorterApp:
         actions.grid(row=3, column=0, sticky="ew", pady=(px(8), 0))
         actions.columnconfigure(1, weight=1)
         details_toggle = ttk.Checkbutton(actions, text="Details", variable=self.details_var,
-                                         command=self._toggle_details)
+                                         command=self._toggle_details, style="Switch.TCheckbutton")
         details_toggle.grid(row=0, column=0, sticky="w")
         self._tip(details_toggle, "Show the full paths and reasoning for the selected row")
         summary = ttk.Label(actions, textvariable=self.summary_var, style="CardMuted.TLabel")
@@ -733,8 +749,17 @@ class SmartSorterApp:
                 self.root.state("normal")
             self.root.lift()
             self.root.attributes("-topmost", True)
-            self.root.after(300, lambda: self.root.attributes("-topmost", False))
+            if self.topmost_job:
+                self.root.after_cancel(self.topmost_job)
+            self.topmost_job = self.root.after(300, self._unpin)
             self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _unpin(self) -> None:
+        self.topmost_job = None
+        try:
+            self.root.attributes("-topmost", False)
         except tk.TclError:
             pass
 
@@ -742,15 +767,16 @@ class SmartSorterApp:
     def _build_activity_page(self, page: ttk.Frame) -> None:
         page.rowconfigure(1, weight=1)
         self._page_header(page, "Your little wins, all in one place",
-                          "Every batch is listed here — and any of them can be undone, not just the last.")
+                          "Every batch is listed here — and any of them can be undone, not just the last. "
+                          "Storage clean-ups are restored from the Recycle Bin.")
         card = self._card(page)
-        card.grid(row=1, column=0, sticky="nsew", pady=(14, 0))
+        card.grid(row=1, column=0, sticky="nsew", pady=(self.px(12), 0))
         card.columnconfigure(0, weight=1)
         card.rowconfigure(1, weight=1)
         toolbar = ttk.Frame(card, style="Card.TFrame")
         toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 10))
         toolbar.columnconfigure(2, weight=1)
-        ttk.Label(toolbar, text="Search", style="CardMuted.TLabel").grid(row=0, column=0, padx=(0, 6))
+        self._search_icon(toolbar).grid(row=0, column=0, padx=(0, 6))
         search = ttk.Entry(toolbar, textvariable=self.history_search_var, width=24)
         search.grid(row=0, column=1, sticky="w")
         self._tip(search, "Filter by category, date or status")
@@ -767,7 +793,7 @@ class SmartSorterApp:
         for column, title, width, stretch in (("time", "When", 190, False), ("ago", "", 90, False),
                                               ("count", "Files", 60, False), ("status", "Status", 150, False),
                                               ("categories", "Categories", 420, True)):
-            self.history.heading(column, text=title)
+            self.history.heading(column, text=title, anchor="center" if column == "count" else "w")
             self.history.column(column, width=self.px(width), minwidth=self.px(50), stretch=stretch,
                                 anchor="center" if column == "count" else "w")
         self.history.grid(row=1, column=0, sticky="nsew")
@@ -776,41 +802,102 @@ class SmartSorterApp:
         self.history.configure(yscrollcommand=scroll.set)
         self.history.bind("<Double-1>", lambda event: self._view_batch())
         self.history.bind("<Return>", lambda event: self._view_batch())
-        self.history_empty = self._label(card, text="Nothing organized yet.\nYour batches will show up here.",
-                                         fg="faint", font=(FONT, 11), justify="center")
+        self.history_empty = EmptyState(card, self.paint, icon_name="activity", scale=self.scale,
+                                        text="Nothing organized yet.\nYour batches will show up here.")
         self.history_note = ttk.Label(card, text="", style="CardSmall.TLabel")
         self.history_note.grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+    # -------------------------------------------------------------- folders
+    def _build_folders_page(self, page: ttk.Frame) -> None:
+        px = self.px
+        page.rowconfigure(2, weight=1)
+        self._page_header(page, "One home, one name",
+                          "Fold look-alike folders together and stack numbered copies so the newest keeps the name. "
+                          "Every change can be undone.")
+        stats = ttk.Frame(page)
+        stats.grid(row=1, column=0, sticky="ew", pady=(px(10), px(2)))
+        self.folder_stat_vars: dict[str, tk.StringVar] = {}
+        for index, (key, title, tint, icon_name, tip) in enumerate((
+                ("groups", "Look-alike groups", "stat1", "groups", "Sets of folders whose names mean the same thing"),
+                ("stacks", "Copy pile-ups", "stat3", "fold",
+                 "Files saved again and again as (1), (2)…: the newest keeps the name, the rest go to Older versions"),
+                ("files", "Files to move", "stat2", "move", "Files that move when everything here is tidied"))):
+            stats.columnconfigure(index, weight=1, uniform="fstat")
+            variable = tk.StringVar(value="0")
+            self.folder_stat_vars[key] = variable
+            self._tile(stats, title, variable, icon_name, tint, tip).grid(
+                row=0, column=index, sticky="ew", padx=(0 if index == 0 else px(4), 0))
+
+        card = self._card(page, padding=px(12))
+        card.grid(row=2, column=0, sticky="nsew")
+        card.columnconfigure(0, weight=1)
+        card.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(card, style="Card.TFrame")
+        toolbar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(8)))
+        toolbar.columnconfigure(0, weight=1)
+        ttk.Label(toolbar, text="Folders and copies", style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        for column, (title, command, style, tip) in enumerate((
+                ("Scan again", self.refresh_folders, "TButton", "Look for look-alike folders and copy pile-ups again"),
+                ("Keep this name", self._keep_selected_folder, "TButton",
+                 "Make the selected folder the one the others fold into"),
+                ("Tidy selected", self._tidy_selected, "TButton", "Merge or stack only what you selected"),
+                ("Tidy all", lambda: self.merge_folder_groups(list(self.folder_groups), list(self.copy_stacks)),
+                 "Primary.TButton", "Fold every group into the folder marked keep and stack every pile-up")),
+                start=1):
+            button = ttk.Button(toolbar, text=title, style=style, command=command)
+            button.grid(row=0, column=column, padx=(px(8), 0))
+            self._tip(button, tip)
+            self.input_widgets.append(button)
+
+        self.folder_tree = ttk.Treeview(card, columns=("files", "action", "where"), show="tree headings",
+                                        selectmode="extended", height=4)
+        self.folder_tree.heading("#0", text="Folder", anchor="w")
+        self.folder_tree.column("#0", width=px(280), minwidth=px(120), stretch=False)
+        for column, title, width, stretch in (("files", "Items", 70, False), ("action", "What happens", 330, False),
+                                              ("where", "Inside", 260, True)):
+            self.folder_tree.heading(column, text=title, anchor="center" if column == "files" else "w")
+            self.folder_tree.column(column, width=px(width), minwidth=px(50), stretch=stretch,
+                                    anchor="center" if column == "files" else "w")
+        self.folder_tree.grid(row=1, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(card, orient="vertical", command=self.folder_tree.yview)
+        scroll.grid(row=1, column=1, sticky="ns")
+        self.folder_tree.configure(yscrollcommand=scroll.set)
+        self.folder_tree.bind("<Double-1>", lambda event: self._open_selected_folder())
+        self.folder_tree.bind("<Return>", lambda event: self._open_selected_folder())
+        self.folder_tree.bind("<Button-3>", self._folder_menu)
+        self.folder_empty = EmptyState(card, self.paint, icon_name="folders", scale=self.scale,
+                                       text="Nothing to tidy\nEvery topic has one folder and every file one name.")
+        self.folder_note = self._label(card, text="", font=(FONT, 9), fg="muted", anchor="w", justify="left")
+        self.folder_note.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(px(8), 0))
+        card.bind("<Configure>", lambda event: self.folder_note.configure(wraplength=max(px(200), event.width - px(30))))
 
     # ----------------------------------------------------------- insights
     def _build_insights_page(self, page: ttk.Frame) -> None:
         page.rowconfigure(1, weight=1)
         self._page_header(page, "How tidy are things?", "All-time numbers from your sorting history.")
-        scroller = ScrollableFrame(page, self.paint, style="TFrame")
-        scroller.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
-        self.paint(scroller.canvas, background="bg")
+        scroller = ScrollableFrame(page, self.paint, style="TFrame", surface="bg")
+        scroller.grid(row=1, column=0, sticky="nsew", pady=(self.px(10), 0))
         body = scroller.body
         body.columnconfigure(0, weight=1, uniform="half")
         body.columnconfigure(1, weight=1, uniform="half")
         stats = ttk.Frame(body)
-        stats.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 12))
+        stats.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, self.px(6)))
         self.insight_vars: dict[str, tk.StringVar] = {}
-        for index, (key, title, color) in enumerate((("kept", "FILES ORGANIZED", "stat1"), ("batches", "BATCHES", "stat2"),
-                                                     ("undone", "PUT BACK BY UNDO", "stat3"),
-                                                     ("top", "FAVOURITE CATEGORY", "stat4"))):
+        for index, (key, title, tint, icon_name) in enumerate((
+                ("kept", "Files organized", "stat1", "kept"), ("batches", "Batches", "stat2", "batches"),
+                ("undone", "Put back by undo", "stat3", "undo"), ("top", "Favourite category", "stat4", "star"))):
             stats.columnconfigure(index, weight=1, uniform="istat")
             variable = tk.StringVar(value="0")
             self.insight_vars[key] = variable
-            card = self.paint(tk.Frame(stats, padx=14, pady=8), background=color)
-            card.grid(row=0, column=index, sticky="ew", padx=(0 if index == 0 else 10, 0))
-            self._label(card, text=title, bg=color, fg="stat_label", font=(FONT, 8, "bold")).pack(anchor="w")
-            self._label(card, textvariable=variable, bg=color, fg="stat_ink", font=(FONT, 18, "bold")).pack(anchor="w")
+            self._tile(stats, title, variable, icon_name, tint).grid(
+                row=0, column=index, sticky="ew", padx=(0 if index == 0 else self.px(4), 0))
         self.insight_since = ttk.Label(body, text="", style="Muted.TLabel", font=(FONT, 9))
         self.insight_since.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         def chart_card(row: int, column: int, title: str, subtitle: str, height: int) -> tk.Canvas:
             card = self._card(body)
-            card.grid(row=row, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 6 if column == 0 else 0),
-                      pady=(0, 12))
+            card.grid(row=row, column=column, sticky="nsew", padx=(0 if column == 0 else 3, 3 if column == 0 else 0),
+                      pady=(0, self.px(4)))
             card.columnconfigure(0, weight=1)
             ttk.Label(card, text=title, style="Section.TLabel").grid(row=0, column=0, sticky="w")
             ttk.Label(card, text=subtitle, style="CardSmall.TLabel").grid(row=1, column=0, sticky="w", pady=(0, 8))
@@ -822,7 +909,7 @@ class SmartSorterApp:
         self.month_chart = chart_card(2, 1, "Last six months", "Files organized per month", 200)
         self.classifier_chart = chart_card(3, 0, "How files were recognized", "Rules, Gemini or file type", 110)
         folders = self._card(body)
-        folders.grid(row=3, column=1, sticky="nsew", padx=(6, 0), pady=(0, 12))
+        folders.grid(row=3, column=1, sticky="nsew", padx=(3, 0), pady=(0, self.px(4)))
         folders.columnconfigure(0, weight=1)
         ttk.Label(folders, text="Busiest folders", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(folders, text="Click one to open it", style="CardSmall.TLabel").grid(row=1, column=0, sticky="w", pady=(0, 8))
@@ -839,7 +926,7 @@ class SmartSorterApp:
         self._page_header(page, "Teach it your kind of tidy",
                           "Rules run first and the highest priority wins. Everything else is sorted by type.")
         card = self._card(page)
-        card.grid(row=1, column=0, sticky="nsew", pady=(14, 10))
+        card.grid(row=1, column=0, sticky="nsew", pady=(self.px(12), self.px(2)))
         card.columnconfigure(0, weight=1)
         card.rowconfigure(1, weight=1)
         toolbar = ttk.Frame(card, style="Card.TFrame")
@@ -854,7 +941,7 @@ class SmartSorterApp:
         for column, title, width, stretch in (("priority", "Priority", 70, False), ("name", "Name", 150, False),
                                               ("destination", "Destination", 260, False),
                                               ("keywords", "Keywords", 280, True), ("types", "Only types", 140, False)):
-            self.rules_tree.heading(column, text=title)
+            self.rules_tree.heading(column, text=title, anchor="w")
             self.rules_tree.column(column, width=self.px(width), minwidth=self.px(50), stretch=stretch)
         self.rules_tree.grid(row=1, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(card, orient="vertical", command=self.rules_tree.yview)
@@ -868,7 +955,7 @@ class SmartSorterApp:
         lower.columnconfigure(0, weight=1, uniform="lower")
         lower.columnconfigure(1, weight=1, uniform="lower")
         tester = self._card(lower)
-        tester.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        tester.grid(row=0, column=0, sticky="nsew", padx=(0, 3))
         tester.columnconfigure(0, weight=1)
         top = ttk.Frame(tester, style="Card.TFrame")
         top.grid(row=0, column=0, sticky="ew")
@@ -887,7 +974,7 @@ class SmartSorterApp:
         self.try_folder_button.grid_remove()
 
         roots = self._card(lower)
-        roots.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        roots.grid(row=0, column=1, sticky="nsew", padx=(3, 0))
         roots.columnconfigure(0, weight=1)
         ttk.Label(roots, text="Where your files feel at home", style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(roots, text="Roots you can use in rules · double-click to open", style="CardSmall.TLabel").grid(
@@ -895,7 +982,7 @@ class SmartSorterApp:
         self.roots_tree = ttk.Treeview(roots, columns=("root", "path", "state"), show="headings", height=5)
         for column, title, width, stretch in (("root", "Root", 90, False), ("path", "Folder", 260, True),
                                               ("state", "", 80, False)):
-            self.roots_tree.heading(column, text=title)
+            self.roots_tree.heading(column, text=title, anchor="w")
             self.roots_tree.column(column, width=self.px(width), minwidth=self.px(50), stretch=stretch)
         self.roots_tree.grid(row=2, column=0, sticky="nsew")
         self.roots_tree.bind("<Double-1>", self._open_root)
@@ -905,10 +992,14 @@ class SmartSorterApp:
         page.rowconfigure(1, weight=1)
         self._page_header(page, "Make it your kind of tidy",
                           "Changes to sorting are saved to your settings file. App preferences apply right away.")
-        scroller = ScrollableFrame(page, self.paint)
-        scroller.grid(row=1, column=0, sticky="nsew", pady=(14, 0))
+        wrap = self._card(page, padding=(self.px(4), self.px(6)))
+        wrap.grid(row=1, column=0, sticky="nsew", pady=(self.px(12), 0))
+        wrap.columnconfigure(0, weight=1)
+        wrap.rowconfigure(0, weight=1)
+        scroller = ScrollableFrame(wrap, self.paint)
+        scroller.grid(row=0, column=0, sticky="nsew")
         body = scroller.body
-        body.configure(padding=(16, 12))
+        body.configure(padding=(self.px(14), self.px(8)))
         body.columnconfigure(1, weight=1)
         self.s_vars: dict[str, tk.Variable] = {
             "library": tk.StringVar(), "duplicate": tk.StringVar(), "confidence": tk.IntVar(value=0),
@@ -917,7 +1008,8 @@ class SmartSorterApp:
             "ignored_ext": tk.StringVar(), "patterns": tk.StringVar(), "notify": tk.BooleanVar(),
             "notify_max": tk.StringVar(), "gemini": tk.BooleanVar(), "model": tk.StringVar(),
             "g_images": tk.BooleanVar(), "g_pdf": tk.BooleanVar(), "g_text": tk.BooleanVar(),
-            "g_subfolder": tk.BooleanVar(),
+            "g_subfolder": tk.BooleanVar(), "g_reuse": tk.BooleanVar(), "versions": tk.BooleanVar(),
+            "g_titles": tk.BooleanVar(),
         }
         row = 0
 
@@ -945,7 +1037,7 @@ class SmartSorterApp:
 
         def check(label: str, key: str, hint: str = "") -> None:
             nonlocal row
-            box = ttk.Checkbutton(body, text=label, variable=self.s_vars[key])
+            box = ttk.Checkbutton(body, text=label, variable=self.s_vars[key], style="Switch.TCheckbutton")
             box.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
             if hint:
                 self._tip(box, hint)
@@ -973,6 +1065,10 @@ class SmartSorterApp:
         duplicate = ttk.Combobox(body, textvariable=self.s_vars["duplicate"], values=tuple(DUPLICATE_CHOICES.values()),
                                  state="readonly")
         labelled("When a file is a duplicate", duplicate, "What to do when an identical file already sits in the destination")
+        check("Keep the newest version under its name; older ones go to an Older versions folder", "versions",
+              "When a document with the same name but different content arrives (a re-download), it takes the name "
+              "and the older one moves into Older versions. Off: the new one gets a number, like Report (1).docx. "
+              "Photos, music and videos always get a number.")
         confidence_row = ttk.Frame(body, style="Card.TFrame")
         confidence_row.columnconfigure(0, weight=1)
         scale = ttk.Scale(confidence_row, from_=0, to=100, orient="horizontal",
@@ -1014,6 +1110,11 @@ class SmartSorterApp:
         check("Send PDF files to Gemini", "g_pdf")
         check("Send extracted document text to Gemini", "g_text")
         check("Let Gemini name a content subfolder (e.g. Screenshots\\2026\\Terminal)", "g_subfolder")
+        check("Reuse a look-alike folder instead of making a near-twin (Action Plan / Action Plans)", "g_reuse",
+              "Before creating a folder, look for one whose name means the same thing and file it there")
+        check("Describe files with meaningless names (Screenshot 2026-11-04 191104 - API usage quotas.png)",
+              "g_titles", "Screenshots, IMG_1234, download.jpg and similar get a short description of what they "
+                          "show, so you can find them by what's in them. Undo restores the original name.")
 
         section("App", "These apply immediately.")
         theme_row = ttk.Frame(body, style="Card.TFrame")
@@ -1022,14 +1123,27 @@ class SmartSorterApp:
                             command=lambda: self.set_theme(self.theme_var.get())).pack(side="left", padx=(0, 12))
         labelled("Theme", theme_row)
         auto = ttk.Checkbutton(body, text="Auto-tidy: sort new files in my inbox folders automatically",
-                               variable=self.auto_tidy_var,
+                               variable=self.auto_tidy_var, style="Switch.TCheckbutton",
                                command=lambda: self._set_auto_tidy(bool(self.auto_tidy_var.get())))
         auto.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
         row += 1
         startup = ttk.Checkbutton(body, text="Open Smart File Organizer when I sign in to Windows (minimized)",
-                                  variable=self.startup_var, command=self._toggle_startup)
+                                  variable=self.startup_var, command=self._toggle_startup, style="Switch.TCheckbutton")
         startup.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
         self._tip(startup, "Pairs well with auto-tidy so new downloads are sorted all day")
+        row += 1
+        tray_box = ttk.Checkbutton(body, text="Keep running in the notification area when I close the window",
+                                   variable=self.tray_var, command=self._toggle_close_to_tray,
+                                   style="Switch.TCheckbutton")
+        tray_box.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
+        self._tip(tray_box, "Auto-tidy keeps sorting with the window closed. Click the tray icon to open the app; "
+                            "right-click it to pause auto-tidy, find a file or quit.")
+        row += 1
+        motion = ttk.Checkbutton(body, text="Animations and effects", variable=self.animations_var,
+                                 command=self._toggle_animations, style="Switch.TCheckbutton")
+        motion.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
+        self._tip(motion, "Sliding pages, counting numbers and the drifting sidebar. "
+                          "Also off when Windows animation effects are off.")
         row += 1
 
         section("Settings file", "Advanced: switch to a different settings file or edit it by hand.")
@@ -1051,9 +1165,10 @@ class SmartSorterApp:
         bar.columnconfigure(0, weight=1)
         self.settings_dirty_label = ttk.Label(bar, text="", style="Muted.TLabel")
         self.settings_dirty_label.grid(row=0, column=0, sticky="w")
-        self.revert_button = ttk.Button(bar, text="Revert", command=self._load_settings_form, state="disabled")
+        self.revert_button = ttk.Button(bar, text="Revert", style="Bg.TButton", command=self._load_settings_form,
+                                        state="disabled")
         self.revert_button.grid(row=0, column=1, padx=(8, 8))
-        self.save_button = ttk.Button(bar, text="Save changes", style="Primary.TButton", command=self.save_settings,
+        self.save_button = ttk.Button(bar, text="Save changes", style="Bg.Primary.TButton", command=self.save_settings,
                                       state="disabled")
         self.save_button.grid(row=0, column=2)
         for variable in self.s_vars.values():
@@ -1064,13 +1179,13 @@ class SmartSorterApp:
         page.rowconfigure(2, weight=1)
         self._page_header(page, "About Smart File Organizer", f"Version {__version__} · safe, explainable file sorting for Windows")
         paths = self._card(page)
-        paths.grid(row=1, column=0, sticky="ew", pady=(14, 10))
+        paths.grid(row=1, column=0, sticky="ew", pady=(self.px(12), self.px(2)))
         paths.columnconfigure(1, weight=1)
         ttk.Label(paths, text="Where things are kept", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         self.about_paths: dict[str, ttk.Label] = {}
         for index, key in enumerate(("Settings file", "History log", "App data folder", "Error log"), start=1):
             ttk.Label(paths, text=key, style="CardMuted.TLabel").grid(row=index, column=0, sticky="w", padx=(0, 16), pady=3)
-            value = ttk.Label(paths, text="", style="Card.TLabel")
+            value = ttk.Label(paths, text="", style="Card.TLabel", font=(self.mono, 8))
             value.grid(row=index, column=1, sticky="w", pady=3)
             self.about_paths[key] = value
             ttk.Button(paths, text="Open", style="Small.TButton",
@@ -1088,21 +1203,36 @@ class SmartSorterApp:
         self.health_frame = ttk.Frame(health, style="Card.TFrame")
         self.health_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
         ttk.Label(page, text="MIT licensed · Files never leave your PC unless you switch Gemini on.",
-                  style="Muted.TLabel", font=(FONT, 8)).grid(row=3, column=0, sticky="w", pady=(8, 0))
+                  style="Hint.TLabel").grid(row=3, column=0, sticky="w", pady=(self.px(4), 0))
 
     # ------------------------------------------------------------ navigation
     def _show_page(self, page: str) -> None:
         if page not in self.pages:
             return
+        target = self.pages[page]
+        changed = page != self.current_page or not target.winfo_ismapped()
+        first = not any(frame.winfo_manager() for frame in self.pages.values())
         self.current_page = page
-        self.pages[page].tkraise()
-        self._highlight_nav()
+        for key, frame in self.pages.items():
+            if key != page and frame.winfo_manager():
+                frame.place_forget()
+        target.place(x=0, y=0, relwidth=1, relheight=1)
+        target.tkraise()
+        if changed and not first:
+            shift = self.px(28)
+            self.motion.tween("page", 340, lambda t: target.place_configure(x=int(round(shift * (1 - t)))),
+                              ease=ease_out_quint)
+        self.sidebar.set_active(page, animate=not first)
         if page == "insights" and self.insights_dirty:
             self.refresh_insights()
         elif page == "about":
             self._refresh_about()
         elif page == "activity":
             self.history.focus_set()
+        elif page == "folders" and not self.busy:
+            self.refresh_folders()
+        elif page == "storage":
+            self._storage_shown()
 
     def _bind_shortcuts(self) -> None:
         root = self.root
@@ -1113,7 +1243,8 @@ class SmartSorterApp:
                 return "break"
             return handler
 
-        root.bind("<F5>", guarded(lambda: self.preview() if not self.busy else None))
+        root.bind("<F5>", guarded(lambda: self.start_storage_scan() if self.current_page == "storage"
+                                  else (self.preview() if not self.busy else None)))
         root.bind("<Control-p>", guarded(lambda: self.preview() if not self.busy else None))
         root.bind("<Control-Return>", guarded(self.apply_selected))
         root.bind("<Control-z>", guarded(lambda: self.undo_last_batch() if not self._typing() else None))
@@ -1123,6 +1254,8 @@ class SmartSorterApp:
         root.bind("<Control-o>", guarded(self._choose_folder))
         root.bind("<Control-t>", guarded(self.toggle_theme))
         root.bind("<F1>", guarded(self.show_shortcuts))
+        root.bind("<Control-k>", guarded(self.open_find))
+        root.bind("<Control-K>", guarded(self.open_find))
         root.bind("<Escape>", lambda event: self._escape())
         for index, (key, _, _) in enumerate(PAGES, start=1):
             root.bind(f"<Control-Key-{index}>", guarded(lambda page=key: self._show_page(page)))
@@ -1136,7 +1269,9 @@ class SmartSorterApp:
         self.search_entry.select_range(0, tk.END)
 
     def _escape(self) -> None:
-        if self.busy:
+        if self.current_page == "storage" and self.storage_scanning:
+            self.cancel_storage_scan()
+        elif self.busy:
             self.cancel_task()
         elif self.search_var.get():
             self.search_var.set("")
@@ -1149,24 +1284,59 @@ class SmartSorterApp:
         self.set_theme("dark" if self.theme_var.get() == "light" else "light")
 
     def set_theme(self, name: str) -> None:
+        if name not in ("light", "dark"):
+            return
+        # A quick dip in window opacity hides the repaint and reads as a cross-fade.
+        dip = self.motion.enabled and self.root.state() in ("normal", "zoomed") and bool(self.root.winfo_viewable())
+        if dip:
+            self.root.attributes("-alpha", 0.82)
         self.theme_var.set(name)
         self.colors = palette(name)
         apply_styles(self.style, self.colors, self.scale)
         self.root.configure(background=self.colors["bg"])
         self.paint.repaint(self.colors)
         self._apply_tree_tags()
-        self._highlight_nav()
         self._fill_select_menu()
-        self._refresh_theme_button()
+        self.sidebar.set_theme(name, self.colors)
         self._refresh_auto_pill()
-        self._draw_art()
+        for tile in self.tiles:
+            tile.repaint()
+        self.progress.repaint()
+        self.storage_progress.repaint()
         self._redraw_charts()
-        self.toast.hide()
+        self._draw_storage_meters()
+        self._refresh_about()
+        self._style_chrome()
+        self.toast.hide(animate=False)
+        self._close_find()
         self.ui_state.theme = name
         save_state(self.state_file, self.ui_state)
+        if dip:
+            self.root.update_idletasks()
+            self.motion.tween("window", 320, lambda t: self.root.attributes("-alpha", 0.82 + 0.18 * t),
+                              ease=ease_out_cubic)
 
-    def _refresh_theme_button(self) -> None:
-        self.theme_button.configure(text="☾  Dark mode" if self.theme_var.get() == "light" else "☀  Light mode")
+    def _toggle_close_to_tray(self) -> None:
+        self.ui_state.close_to_tray = bool(self.tray_var.get())
+        save_state(self.state_file, self.ui_state)
+
+    def _toggle_animations(self) -> None:
+        enabled = bool(self.animations_var.get())
+        self.motion.set_enabled(enabled)
+        self.ui_state.animations = enabled
+        save_state(self.state_file, self.ui_state)
+        if not enabled:
+            self.root.attributes("-alpha", 1.0)
+
+    def _section_title(self, parent: tk.Misc, step: str, title: str) -> ttk.Frame:
+        frame = ttk.Frame(parent, style="Card.TFrame")
+        ttk.Label(frame, text=step, style="Step.TLabel").pack(side="left", padx=(0, self.px(8)))
+        ttk.Label(frame, text=title, style="Section.TLabel").pack(side="left")
+        return frame
+
+    def _search_icon(self, parent: tk.Misc) -> tk.Label:
+        glyph, family = icon("search")
+        return self._label(parent, text=glyph, font=(family, 11), fg="muted")
 
     def _apply_tree_tags(self) -> None:
         c = self.colors
@@ -1179,6 +1349,10 @@ class SmartSorterApp:
         self.history.tag_configure("undone", foreground=c["dup_ink"])
         self.rules_tree.tag_configure("alternate", background=c["row_alt"])
         self.roots_tree.tag_configure("missing", foreground=c["dup_ink"])
+        self.folder_tree.tag_configure("keep", background=c["soft"], foreground=c["ink"], font=(FONT, 10, "bold"))
+        self.folder_tree.tag_configure("other", foreground=c["ink"])
+        self.folder_tree.tag_configure("empty", foreground=c["dup_ink"])
+        self._apply_storage_tags()
 
     # ---------------------------------------------------------------- config
     def _reload_config(self) -> None:
@@ -1246,6 +1420,8 @@ class SmartSorterApp:
         self.insights_dirty = True
         if self.current_page == "insights":
             self.refresh_insights()
+        if self.folders_job is None:
+            self.folders_job = self.root.after_idle(self._scheduled_folder_refresh)
         if self.auto_tidy is not None and self.auto_tidy.running:
             self.auto_tidy.stop()
             self._start_auto_tidy()
@@ -1384,6 +1560,9 @@ class SmartSorterApp:
             extras.append(f"{result.skipped_in_place} already in place")
         if result.duplicates:
             extras.append(f"{result.duplicates} duplicate(s)")
+        new_folders = {self.moves_by_iid[iid].destination.parent for iid in self.new_folder_rows}
+        if new_folders:
+            extras.append(f"{len(new_folders)} new folder(s)")
         extra_text = f" ({', '.join(extras)})" if extras else ""
         self.status_var.set(f"Previewed {len(result.moves)} action(s) from {len(result.files)} file(s){extra_text}")
         self.last_scan_var.set(f"Last preview {time.strftime('%H:%M')} · {len(result.files)} file(s) checked")
@@ -1400,12 +1579,15 @@ class SmartSorterApp:
         self.moves_by_iid.clear()
         self.row_state.clear()
         self.row_error.clear()
+        self.new_folder_rows.clear()
         self.row_order = []
         for index, move in enumerate(moves):
             iid = f"move-{index}"
             self.moves_by_iid[iid] = move
             self.row_state[iid] = ("skipped" if move.note == "duplicate skipped" else "moved") if applied else "pending"
             self.row_order.append(iid)
+            if not applied and not move.destination.parent.is_dir():
+                self.new_folder_rows.add(iid)
         if not moves:
             self.empty_label.configure(text="A fresh start is a click away.\nPreview a folder to see where everything belongs.")
         self._render_plan()
@@ -1423,18 +1605,25 @@ class SmartSorterApp:
             action = move_action_label(move, applied=False)
         else:
             action = {"moved": "Moved ✓", "failed": "Not moved", "skipped": "Skipped"}.get(state, state)
+        goes_to = notifier.friendly_folder(move.destination.parent, Path.home())
         return (
             move.source.name,
             format_size(size),
             format_mtime(mtime),
             move.classification.category,
-            notifier.friendly_folder(move.destination.parent, Path.home()),
+            f"{goes_to}  (new)" if self._row_note(iid) == "new folder" else goes_to,
             action,
             format_confidence(move.classification.confidence),
             move.classification.source,
             move.classification.reason,
-            self.row_error.get(iid) or move.note,
+            self._row_note(iid),
         )
+
+    def _row_note(self, iid: str) -> str:
+        move = self.moves_by_iid[iid]
+        if self.row_error.get(iid) or move.note:
+            return self.row_error.get(iid) or move.note
+        return "new folder" if iid in self.new_folder_rows and self.row_state.get(iid) == "pending" else ""
 
     def _row_tags(self, iid: str, position: int) -> tuple[str, ...]:
         move = self.moves_by_iid[iid]
@@ -1545,9 +1734,11 @@ class SmartSorterApp:
             moves = [self.moves_by_iid[iid] for iid in selection]
             size = sum(self.meta.get(move.source, (0, None))[0] or 0 for move in moves)
             folders = len({move.destination.parent for move in moves})
+            fresh = len({self.moves_by_iid[iid].destination.parent for iid in selection if self._row_note(iid) == "new folder"})
             self.detail_title.configure(text=f"{len(selection)} rows selected · {format_size(size)}")
             sources = len({move.source.parent for move in moves})
-            self.detail_values["Path"].configure(text=f"from {sources} folder(s)  →  into {folders} folder(s)")
+            self.detail_values["Path"].configure(text=f"from {sources} folder(s)  →  into {folders} folder(s)"
+                                                      + (f", {fresh} of them new" if fresh else ""))
             self.detail_values["Why"].configure(text=category_summary(moves))
             return
         iid = selection[0]
@@ -1557,7 +1748,7 @@ class SmartSorterApp:
         self.detail_title.configure(text="  ·  ".join(part for part in parts if part))
         self.detail_values["Path"].configure(text=f"{move.source.parent}  →  {move.destination}")
         why = f"{move.classification.reason}  ·  {move.classification.source}  ·  {format_confidence(move.classification.confidence)}"
-        note = self.row_error.get(iid) or move.note
+        note = self._row_note(iid)
         self.detail_values["Why"].configure(text=why + (f"  ·  {note}" if note else ""))
 
     def _select_all(self) -> None:
@@ -1613,6 +1804,8 @@ class SmartSorterApp:
         menu.add_separator()
         menu.add_command(label="Change category…", command=self.change_category,
                          state="normal" if pending and not self.busy else "disabled")
+        menu.add_command(label="Always sort files like this…", command=lambda: self.change_category(teach=True),
+                         state="normal" if pending and not self.busy else "disabled")
         menu.add_command(label=f"Select all “{move.classification.category}”",
                          command=lambda: self._select_same_category(move.classification.category))
         menu.add_command(label="Remove from plan", accelerator="Del", command=self.remove_selected_rows,
@@ -1652,15 +1845,20 @@ class SmartSorterApp:
         self._render_plan()
         self.status_var.set(f"Removed {len(targets)} row(s) from the plan — those files stay where they are")
 
-    def change_category(self) -> None:
+    def change_category(self, *, teach: bool = False) -> None:
         targets = [iid for iid in self.tree.selection() if self.row_state.get(iid) == "pending"]
         if not targets or self.preview_settings is None:
             return
         organizer = Organizer(self.preview_settings)
         current = self.moves_by_iid[targets[0]].classification.category
+        names = [self.moves_by_iid[iid].source.name for iid in targets]
+        keywords = {learn.suggested_keyword(name) for name in names}
+        suffixes = {Path(name).suffix.casefold() for name in names}
         dialog = CategoryDialog(self.root, self.colors, categories=organizer.categories(), current=current,
-                                count=len(targets))
+                                count=len(targets), keyword=keywords.pop() if len(keywords) == 1 else "",
+                                extension=suffixes.pop() if len(suffixes) == 1 else "", teach=teach)
         category = dialog.result
+        learned = getattr(dialog, "learned", None)
         if not category:
             return
         problems: list[str] = []
@@ -1678,6 +1876,25 @@ class SmartSorterApp:
         self.status_var.set(f"Moved {len(targets) - len(problems)} row(s) to {category}")
         if problems:
             messagebox.showinfo("Change category", "\n".join(problems[:8]))
+        if learned:
+            self._learn_rule(organizer, category, *learned)
+
+    def _learn_rule(self, organizer: Organizer, category: str, keyword: str, extension: str) -> None:
+        """Save a correction as a rule so files like it go there by themselves."""
+        destination = organizer.classifier._destination_for_category(category)
+        if destination is None:
+            return
+        try:
+            learn.teach(self.config_path, category=category, destination=destination, keyword=keyword,
+                        extension=extension or None)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Couldn't save the rule", str(exc))
+            return
+        self.settings_dirty = False
+        self._load_config_from_entry(show_errors=True)
+        what = f"{extension} files" if extension else "files"
+        self.toast.show(f"✓  Learned: {what} named “{keyword}” go to {category} from now on.",
+                        [("Rules", lambda: self._show_page("rules"))], duration_ms=9000)
 
     def ignore_kind(self, *, extension: str | None = None, pattern: str | None = None) -> None:
         what = f"{extension} files" if extension else f"files named “{pattern}”"
@@ -1791,6 +2008,7 @@ class SmartSorterApp:
             self.preview_settings = None
         self.tree.selection_remove(self.tree.selection())
         self._render_plan()
+        self._flash_moved()
         moved = [move for move in result.moves if move.note != "duplicate skipped"]
         folders = len({move.destination.parent for move in moved})
         status = f"Organized {len(moved)} file(s) into {folders} folder(s)"
@@ -1805,8 +2023,7 @@ class SmartSorterApp:
             actions.append(("Open folder", lambda: winshell.open_path(moved[0].destination.parent)))
         self.toast.show(f"✓  {status}.", actions, duration_ms=12000)
         self._update_selection()
-        self.refresh_history()
-        self.insights_dirty = True
+        self._files_changed()
         if result.failures:
             lines = [f"{move.source.name}: {reason}" for move, reason in result.failures[:8]]
             if len(result.failures) > 8:
@@ -1814,11 +2031,24 @@ class SmartSorterApp:
             messagebox.showwarning("Some files stayed put",
                                    "These files are probably open in another app:\n\n" + "\n".join(lines))
 
+    def _flash_moved(self) -> None:
+        """Freshly moved rows light up green, then settle."""
+        glow = mix(self.colors["good"], self.colors["card"], 0.55)
+
+        def step(t: float) -> None:
+            self.tree.tag_configure("moved", background=mix(glow, self.colors["moved"], t))
+
+        self.motion.tween("moved-rows", 1100, step, ease=ease_out_cubic)
+
     # ------------------------------------------------------------------ undo
     def undo_last_batch(self) -> None:
         if self.busy:
             return
         if not self._load_config_from_entry(show_errors=True):
+            return
+        newest = Organizer(self.settings).newest_batch() if self.settings is not None else None
+        if newest is not None and newest.get("kind") == "recycle":
+            self.explain_recycle_restore()  # a Storage clean-up is restored from the Recycle Bin itself
             return
         if not messagebox.askyesno("Undo last batch", "Put the most recent batch of files back where they came from?"):
             return
@@ -1854,10 +2084,7 @@ class SmartSorterApp:
         self.toast.show(f"↺  Put back {restored} file(s) where they came from.", duration_ms=7000)
         if warnings:
             messagebox.showwarning("Undo finished with warnings", "\n".join(warnings[:12]))
-        self.refresh_history()
-        self.insights_dirty = True
-        if self.current_page == "insights":
-            self.refresh_insights()
+        self._files_changed()
 
     # --------------------------------------------------------------- history
     def refresh_history(self) -> None:
@@ -1868,7 +2095,7 @@ class SmartSorterApp:
             except (OSError, ValueError, KeyError):
                 return
         try:
-            self.history_data = Organizer(settings).history(limit=5000)
+            self.history_data = Organizer(settings).history(limit=5000, kinds=("move", "recycle"))
         except OSError:
             return
         self._render_history()
@@ -1885,14 +2112,19 @@ class SmartSorterApp:
             category_text = ", ".join(f"{name}: {count}" for name, count in sorted(
                 categories.items(), key=lambda item: -int(item[1]))) if isinstance(categories, dict) else ""
             count, undone = int(row.get("count", 0)), int(row.get("undone", 0))
+            recycled = row.get("kind") == "recycle"
+            if recycled:
+                status = f"In Recycle Bin · {format_size(int(row.get('bytes', 0) or 0))}"
+            else:
+                status = batch_status(count, undone)
             values = (format_local_time(row.get("timestamp", "")), relative_time(row.get("timestamp", "")),
-                      count, batch_status(count, undone), category_text)
+                      count, status, category_text)
             if terms and not all(term in " ".join(str(value) for value in values).casefold() for term in terms):
                 continue
             iid = f"history-{index}"
             self.history_rows[iid] = row
             tags = ["alternate"] if shown % 2 else []
-            if undone >= count:
+            if undone >= count and not recycled:
                 tags.append("undone")
             self.history.insert("", tk.END, iid=iid, values=values, tags=tuple(tags))
             shown += 1
@@ -1914,13 +2146,19 @@ class SmartSorterApp:
         batch = self._selected_batch()
         if batch is None or self.settings is None:
             return
-        records = Organizer(self.settings).batch_records(str(batch.get("batch_id")))
+        recycled = batch.get("kind") == "recycle"
+        records = Organizer(self.settings).batch_records(str(batch.get("batch_id")), kinds=("move", "recycle"))
         BatchDialog(self.root, self.colors, batch=batch, records=records, on_open=winshell.open_path,
-                    on_reveal=winshell.reveal, on_undo=lambda batch_id: self.undo_batch(batch_id))
+                    on_reveal=winshell.reveal,
+                    on_undo=(lambda batch_id: self.explain_recycle_restore()) if recycled
+                    else (lambda batch_id: self.undo_batch(batch_id)))
 
     def _undo_selected_batch(self) -> None:
         batch = self._selected_batch()
         if batch is None:
+            return
+        if batch.get("kind") == "recycle":
+            self.explain_recycle_restore()
             return
         if int(batch.get("undone", 0)) >= int(batch.get("count", 0)):
             messagebox.showinfo("Undo batch", "Everything in this batch has already been put back.")
@@ -1957,6 +2195,233 @@ class SmartSorterApp:
                         [("Show file", lambda: winshell.reveal(Path(target)))])
 
     # -------------------------------------------------------------- insights
+    # ------------------------------------------------------------- folders
+    def _scheduled_folder_refresh(self) -> None:
+        self.folders_job = None
+        self.refresh_folders()
+
+    def refresh_folders(self) -> None:
+        if self.settings is None:
+            return
+        organizer = Organizer(self.settings)
+        try:
+            groups = organizer.look_alike_folders()
+        except OSError:
+            groups = []
+        try:
+            self.copy_stacks = organizer.copy_stacks()
+        except OSError:
+            self.copy_stacks = []
+        chosen = []
+        for group in groups:
+            # Remember a "Keep this name" choice across rescans.
+            pick = next((self.folder_keep_choice[key] for key in (os.path.normcase(str(group.parent / name))
+                         for name in group.names) if key in self.folder_keep_choice), None)
+            chosen.append(group.with_keep(pick) if pick in group.names else group)
+        self.folder_groups = chosen
+        self._render_folder_groups()
+
+    def _render_folder_groups(self) -> None:
+        tree = self.folder_tree
+        selected = {self.folder_rows.get(iid) for iid in tree.selection()}
+        tree.delete(*tree.get_children())
+        self.folder_rows.clear()
+        home = Path.home()
+        for index, group in enumerate(self.folder_groups):
+            moving = group.files_to_move
+            iid = f"group-{index}"
+            self.folder_rows[iid] = (index, group.keep)
+            tree.insert("", tk.END, iid=iid, open=True, text=f"  {group.keep}", tags=("keep",), values=(
+                group.counts.get(group.keep, 0),
+                f"keep · {moving} item(s) fold in" if moving else "keep · the others are empty",
+                notifier.friendly_folder(group.parent, home)))
+            for position, name in enumerate(group.others):
+                count = group.counts.get(name, 0)
+                child = f"group-{index}-{position}"
+                self.folder_rows[child] = (index, name)
+                tree.insert(iid, tk.END, iid=child, text=name, tags=("other",) if count else ("empty",), values=(
+                    count, f"merge into “{group.keep}”" if count else "remove — it's empty", ""))
+        for iid, row in self.folder_rows.items():
+            if row in selected:
+                tree.selection_add(iid)
+        selected_stacks = {self.copy_rows.get(iid) for iid in tree.selection()}
+        self.copy_rows.clear()
+        for index, stack in enumerate(self.copy_stacks):
+            iid = f"stack-{index}"
+            self.copy_rows[iid] = index
+            older = len(stack.older)
+            tree.insert("", tk.END, iid=iid, open=False, text=f"  {stack.plain_name}", tags=("keep",), values=(
+                len(stack.members), f"newest keeps the name · {older} to Older versions",
+                notifier.friendly_folder(stack.folder, home)))
+            for position, member in enumerate(stack.members):
+                child = f"stack-{index}-{position}"
+                self.copy_rows[child] = index
+                changed = format_mtime(versions_modified(member))
+                tree.insert(iid, tk.END, iid=child, text=member.name, tags=("other",), values=(
+                    "", (f"newest ({changed}) — keeps “{stack.plain_name}”" if position == 0
+                         else f"→ Older versions ({changed})"), ""))
+            if index in selected_stacks:
+                tree.selection_add(iid)
+        groups, stacks = self.folder_groups, self.copy_stacks
+        self.folder_stat_vars["groups"].set(str(len(groups)))
+        self.folder_stat_vars["stacks"].set(str(len(stacks)))
+        self.folder_stat_vars["files"].set(str(sum(group.files_to_move for group in groups)
+                                               + sum(len(stack.moves()) for stack in stacks)))
+        if groups or stacks:
+            self.folder_empty.place_forget()
+        else:
+            self.folder_empty.place(relx=0.5, rely=0.5, anchor="center")
+        settings = self.settings
+        reuse = settings is not None and settings.gemini.reuse_similar_folders
+        versions_on = settings is not None and settings.on_name_clash == "versions"
+        notes = ["✓  New files go into the closest existing folder, so new twins won't appear."
+                 if reuse else "Reusing look-alike folders is off, so new twins can still appear (Settings › Gemini)."]
+        notes.append("✓  A new download of a file you already have replaces it and the older one moves to "
+                     "Older versions, so new pile-ups won't appear." if versions_on else
+                     "Numbered copies are on, so new pile-ups can still appear (Settings › Sorting).")
+        notes.append("Nothing is deleted: clashing names get a number and only folders left empty are removed.")
+        self.folder_note.configure(text=" ".join(notes))
+        self._update_nav_badge("folders", len(groups) + len(stacks))
+
+    def _update_nav_badge(self, page: str, count: int) -> None:
+        self.sidebar.set_badge(page, count)
+
+    def _selected_folder_groups(self) -> list[FolderGroup]:
+        indexes = sorted({self.folder_rows[iid][0] for iid in self.folder_tree.selection() if iid in self.folder_rows})
+        return [self.folder_groups[index] for index in indexes]
+
+    def _selected_copy_stacks(self) -> list[CopyStack]:
+        indexes = sorted({self.copy_rows[iid] for iid in self.folder_tree.selection() if iid in self.copy_rows})
+        return [self.copy_stacks[index] for index in indexes]
+
+    def _tidy_selected(self) -> None:
+        groups, stacks = self._selected_folder_groups(), self._selected_copy_stacks()
+        if not groups and not stacks:
+            messagebox.showinfo("Folders", "Select a group or a pile-up (or one of its rows) first.")
+            return
+        self.merge_folder_groups(groups, stacks)
+
+    def _keep_selected_folder(self) -> None:
+        selection = [iid for iid in self.folder_tree.selection() if iid in self.folder_rows]
+        if len(selection) != 1:
+            messagebox.showinfo("Folders", "Select the one folder whose name you want to keep.")
+            return
+        index, name = self.folder_rows[selection[0]]
+        group = self.folder_groups[index]
+        if name == group.keep:
+            return
+        self.folder_groups[index] = group.with_keep(name)
+        for member in group.names:
+            self.folder_keep_choice[os.path.normcase(str(group.parent / member))] = name
+        self._render_folder_groups()
+        self.folder_tree.selection_set(f"group-{index}")
+
+    def _open_selected_folder(self) -> None:
+        selection = list(self.folder_tree.selection())
+        if not selection:
+            return
+        iid = selection[0]
+        if iid in self.folder_rows:
+            index, name = self.folder_rows[iid]
+            winshell.open_path(self.folder_groups[index].parent / name)
+        elif iid in self.copy_rows:
+            stack = self.copy_stacks[self.copy_rows[iid]]
+            position = iid.rsplit("-", 1)[-1] if iid.count("-") == 2 else ""
+            if position.isdigit():
+                winshell.reveal(stack.members[int(position)])
+            else:
+                winshell.open_path(stack.folder)
+
+    def _folder_menu(self, event: tk.Event) -> None:
+        iid = self.folder_tree.identify_row(event.y)
+        if iid in self.copy_rows:
+            if iid not in self.folder_tree.selection():
+                self.folder_tree.selection_set(iid)
+            stack = self.copy_stacks[self.copy_rows[iid]]
+            menu = tk.Menu(self.root, tearoff=False, background=self.colors["card"], foreground=self.colors["ink"],
+                           activebackground=self.colors["selected"], activeforeground=self.colors["selected_ink"])
+            menu.add_command(label="Show in Explorer", command=self._open_selected_folder)
+            menu.add_separator()
+            menu.add_command(label="Stack these copies", command=lambda: self.merge_folder_groups([], [stack]),
+                             state="disabled" if self.busy else "normal")
+            menu.tk_popup(event.x_root, event.y_root)
+            return
+        if not iid or iid not in self.folder_rows:
+            return
+        if iid not in self.folder_tree.selection():
+            self.folder_tree.selection_set(iid)
+        index, name = self.folder_rows[iid]
+        group = self.folder_groups[index]
+        menu = tk.Menu(self.root, tearoff=False, background=self.colors["card"], foreground=self.colors["ink"],
+                       activebackground=self.colors["selected"], activeforeground=self.colors["selected_ink"])
+        menu.add_command(label=f"Open “{name}”", command=self._open_selected_folder)
+        menu.add_command(label="Keep this name", command=self._keep_selected_folder,
+                         state="disabled" if name == group.keep else "normal")
+        menu.add_separator()
+        menu.add_command(label="Merge this group", command=lambda: self.merge_folder_groups([group]),
+                         state="disabled" if self.busy else "normal")
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def merge_folder_groups(self, groups: list[FolderGroup], stacks: list[CopyStack] | None = None) -> None:
+        settings = self.settings
+        stacks = list(stacks or [])
+        if (not groups and not stacks) or self.busy or settings is None:
+            return
+        files = sum(group.files_to_move for group in groups) + sum(len(stack.moves()) for stack in stacks)
+        folders = sum(len(group.others) for group in groups)
+        lines = [f"•  {', '.join(group.others)}  →  {group.keep}" for group in groups[:8]]
+        lines += [f"•  {stack.plain_name}: the newest of {len(stack.members)} keeps the name, "
+                  f"{len(stack.older)} go to Older versions" for stack in stacks[:max(0, 10 - len(lines))]]
+        hidden = len(groups) + len(stacks) - len(lines)
+        if hidden > 0:
+            lines.append(f"…and {hidden} more")
+        what = []
+        if groups:
+            what.append(f"{folders} folder(s) will be folded in")
+        if stacks:
+            what.append(f"{len(stacks)} pile-up(s) will be stacked")
+        if not messagebox.askyesno(
+                "Tidy folders and copies",
+                "\n".join(lines) + f"\n\n{files} item(s) will move: {' and '.join(what)}. "
+                "Nothing is deleted except folders left empty, and you can undo this from Activity.\n\nGo ahead?"):
+            return
+
+        def work() -> tuple[str, list[PlannedMove], int, list[tuple[PlannedMove, str]]]:
+            organizer = Organizer(settings)
+            with self.fs_lock:
+                batch_id, moves, removed = organizer.merge_folders((group.merge for group in groups), stacks)
+            return batch_id, moves, removed, list(organizer.last_failures)
+
+        self._start_task("Tidying folders and copies…", work, self._show_merge)
+
+    def _show_merge(self, payload: object) -> None:
+        batch_id, moves, removed, failures = payload  # type: ignore[misc]
+        moved = [move for move in moves if move.note != "duplicate skipped"]
+        status = f"Tidied folders and copies · {len(moved)} file(s) moved, {removed} empty folder(s) removed"
+        if failures:
+            status += f" · {len(failures)} couldn't be moved"
+        self.status_var.set(status)
+        actions: list[tuple[str, Callable[[], None]]] = []
+        if moved:
+            actions.append(("Undo", lambda: self.undo_batch(batch_id, confirm=False)))
+            actions.append(("Open folder", lambda: winshell.open_path(moved[0].destination.parent)))
+        self.toast.show(f"✓  {status}.", actions, duration_ms=12000)
+        self._files_changed()
+        if failures:
+            lines = [f"{move.source.name}: {reason}" for move, reason in failures[:8]]
+            messagebox.showwarning("Some files stayed put",
+                                   "These files are probably open in another app:\n\n" + "\n".join(lines))
+
+    def _files_changed(self) -> None:
+        """Refresh every view that reads the history log or the sorted folders."""
+        self.refresh_history()
+        self.refresh_folders()
+        self.insights_dirty = True
+        if self._find_open():
+            self.find_dialog.reload()  # type: ignore[union-attr]
+        if self.current_page == "insights":
+            self.refresh_insights()
+
     def refresh_insights(self) -> None:
         if self.settings is None:
             return
@@ -1984,26 +2449,36 @@ class SmartSorterApp:
             link.pack(side="left")
             link.bind("<Button-1>", lambda event, path=folder: winshell.open_path(Path(path)))
             ttk.Label(row, text=f"{count:,} files", style="CardSmall.TLabel").pack(side="right")
-        self._redraw_charts()
+        self.motion.tween("charts", 900, lambda t: self._redraw_charts(progress=t), ease=lambda t: t)
 
     def _schedule_chart_redraw(self) -> None:
+        if self.closing:
+            return
         if self.chart_job:
             self.root.after_cancel(self.chart_job)
         self.chart_job = self.root.after(120, self._redraw_charts)
 
-    def _redraw_charts(self) -> None:
-        self.chart_job = None
+    def _redraw_charts(self, progress: float = 1.0) -> None:
+        if self.chart_job:  # a direct call replaces any pending one
+            try:
+                self.root.after_cancel(self.chart_job)
+            except tk.TclError:
+                pass
+            self.chart_job = None
         insights = self.latest_insights
         if insights is None:
             return
+        if progress >= 1 and self.motion.running("charts"):
+            return  # the grow-in animation is still drawing
         draw_hbars(self.category_chart, insights.by_category.most_common(8), self.colors,
-                   empty="Organize a few files to see this fill up", scale=self.scale)
+                   empty="Organize a few files to see this fill up", scale=self.scale, progress=progress)
         labels = []
         for key, value in insights.by_month:
             year, month = key.split("-")
             labels.append((time.strftime("%b", time.strptime(month, "%m")), value))
-        draw_columns(self.month_chart, labels, self.colors, scale=self.scale)
-        draw_hbars(self.classifier_chart, insights.by_classifier.most_common(4), self.colors, scale=self.scale)
+        draw_columns(self.month_chart, labels, self.colors, scale=self.scale, progress=progress)
+        draw_hbars(self.classifier_chart, insights.by_classifier.most_common(4), self.colors, scale=self.scale,
+                   progress=progress)
 
     # ----------------------------------------------------------------- rules
     def _refresh_rules(self) -> None:
@@ -2123,6 +2598,7 @@ class SmartSorterApp:
             v["recursive"].set(bool(raw.get("recursive", False)))
             v["hidden"].set(bool(raw.get("include_hidden", False)))
             v["cleanup"].set(bool(raw.get("cleanup_empty_folders", False)))
+            v["versions"].set(str(raw.get("on_name_clash", "versions")).casefold() == "versions")
             v["min_age"].set(str(raw.get("minimum_age_seconds", 10)))
             v["interval"].set(str(raw.get("scan_interval_seconds", 15)))
             v["ignored_ext"].set(", ".join(str(item) for item in raw.get("ignored_extensions", [])))
@@ -2137,6 +2613,8 @@ class SmartSorterApp:
             v["g_pdf"].set(bool(gemini.get("send_pdf_files", True)))
             v["g_text"].set(bool(gemini.get("send_document_text", True)))
             v["g_subfolder"].set(bool(gemini.get("suggest_subfolder", False)))
+            v["g_reuse"].set(bool(gemini.get("reuse_similar_folders", True)))
+            v["g_titles"].set(bool(gemini.get("describe_generic_names", True)))
             has_key = bool(os.environ.get("GEMINI_API_KEY"))
             self.gemini_key_label.configure(
                 text="✓ An API key is set in the GEMINI_API_KEY environment variable." if has_key else
@@ -2209,6 +2687,7 @@ class SmartSorterApp:
         raw["recursive"] = bool(v["recursive"].get())
         raw["include_hidden"] = bool(v["hidden"].get())
         raw["cleanup_empty_folders"] = bool(v["cleanup"].get())
+        raw["on_name_clash"] = "versions" if v["versions"].get() else "number"
         raw["minimum_age_seconds"] = whole("min_age", "Wait before sorting", 0)
         raw["scan_interval_seconds"] = whole("interval", "Auto-tidy interval", 2)
         raw["ignored_extensions"] = sorted(parse_extensions(str(v["ignored_ext"].get())))
@@ -2221,7 +2700,9 @@ class SmartSorterApp:
                          "model": str(v["model"].get()).strip() or "gemini-3.6-flash",
                          "send_images": bool(v["g_images"].get()), "send_pdf_files": bool(v["g_pdf"].get()),
                          "send_document_text": bool(v["g_text"].get()),
-                         "suggest_subfolder": bool(v["g_subfolder"].get())}
+                         "suggest_subfolder": bool(v["g_subfolder"].get()),
+                         "reuse_similar_folders": bool(v["g_reuse"].get()),
+                         "describe_generic_names": bool(v["g_titles"].get())}
         return raw
 
     def save_settings(self) -> None:
@@ -2249,9 +2730,15 @@ class SmartSorterApp:
 
     # ----------------------------------------------------------- auto-tidy
     def _set_auto_tidy(self, enabled: bool, *, confirm: bool = True) -> None:
+        paused = self.paused_until > 0
+        self.paused_until = 0.0
         running = self.auto_tidy is not None and self.auto_tidy.running
-        if enabled == running:
+        if enabled == running and not paused:
             self.auto_tidy_var.set(running)
+            return
+        if enabled and paused:
+            self._start_auto_tidy()
+            self.toast.show("Auto-tidy is back on.", duration_ms=4000)
             return
         if enabled:
             if self.settings is None:
@@ -2285,16 +2772,34 @@ class SmartSorterApp:
         self.auto_tidy_var.set(True)
         self._refresh_auto_pill()
 
+    def pause_auto_tidy(self, seconds: int = 3600) -> None:
+        """Stop sorting for a while (from the tray); it comes back on by itself."""
+        if self.auto_tidy is None or not self.auto_tidy.running:
+            return
+        self.auto_tidy.stop()
+        self.auto_tidy = None
+        self.paused_until = time.time() + seconds
+        self.status_var.set(f"Auto-tidy paused until {time.strftime('%H:%M', time.localtime(self.paused_until))}")
+        self._refresh_auto_pill()
+        self._sync_tray()
+
     def _refresh_auto_pill(self) -> None:
         running = self.auto_tidy is not None and self.auto_tidy.running
+        if self.paused_until > 0 and not running:
+            back = time.strftime("%H:%M", time.localtime(self.paused_until))
+            self.auto_pill_var.set(f"◐  Auto-tidy paused until {back}")
+            self.sidebar.set_auto(False, "Auto-tidy paused", f"Back on at {back} · click to resume now")
+            return
         if running and self.auto_tidy is not None:
             wait = self.auto_tidy.seconds_until_next()
-            self.auto_pill_var.set(f"●  Auto-tidy on · {'checking…' if wait == 0 else f'next in {wait}s'}")
-            self.auto_pill.configure(foreground=self.colors["good"])
+            title = f"Auto-tidy on · {'checking…' if wait == 0 else f'next in {wait}s'}"
+            self.auto_pill_var.set(f"●  {title}")
+            detail = self.last_auto_round or "Watching your inbox folders"
         else:
-            self.auto_pill_var.set("○  Auto-tidy is off")
-            self.auto_pill.configure(foreground=self.colors["sidebar_muted"])
-        self.auto_detail.configure(text=self.last_auto_round if running else "Click to sort new files automatically")
+            title = "Auto-tidy is off"
+            self.auto_pill_var.set(f"○  {title}")
+            detail = "Click to sort new files automatically"
+        self.sidebar.set_auto(running, title, detail)
 
     def _handle_auto_round(self, result: TidyRound) -> None:
         if result.error:
@@ -2318,10 +2823,7 @@ class SmartSorterApp:
             actions.append(("Open folder", lambda: winshell.open_path(moved[0].destination.parent)))
         names = ", ".join(move.source.name for move in moved[:2]) + ("…" if len(moved) > 2 else "")
         self.toast.show(f"✓  Auto-tidy sorted {names}", actions, duration_ms=10000)
-        self.refresh_history()
-        self.insights_dirty = True
-        if self.current_page == "insights":
-            self.refresh_insights()
+        self._files_changed()
 
     # ---------------------------------------------------------------- about
     def _about_targets(self) -> dict[str, Path]:
@@ -2366,16 +2868,35 @@ class SmartSorterApp:
                 checks.append(("warn", "Gemini is on but GEMINI_API_KEY is not set"))
             checks.append(("good" if self.settings.notifications.enabled else "off",
                            "Notifications are " + ("on" if self.settings.notifications.enabled else "off")))
+            if gemini.enabled and gemini.suggest_subfolder:
+                checks.append(("good", "New files reuse look-alike folders instead of making twins")
+                              if gemini.reuse_similar_folders else
+                              ("off", "Look-alike folder reuse is off — Gemini may make twin folders"))
+            if self.folder_groups:
+                checks.append(("warn", f"{len(self.folder_groups)} set(s) of look-alike folders — "
+                                       "merge them on the Folders page"))
+            checks.append(("good", "Re-downloads replace the older version, which is kept in Older versions")
+                          if self.settings.on_name_clash == "versions" else
+                          ("off", "Re-downloads get a number, e.g. Report (1).docx"))
+            if self.copy_stacks:
+                checks.append(("warn", f"{len(self.copy_stacks)} pile-up(s) of numbered copies — "
+                                       "stack them on the Folders page"))
+            if gemini.enabled and gemini.describe_generic_names:
+                checks.append(("good", "Files with meaningless names get a short description"))
         running = self.auto_tidy is not None and self.auto_tidy.running
         checks.append(("good" if running else "off", "Auto-tidy is " + ("on" if running else "off")))
+        if self.tray is not None:
+            checks.append(("good", "In the notification area — closing the window keeps it running"
+                           if self.ui_state.close_to_tray else "In the notification area"))
         startup = winshell.startup_enabled()
         self.startup_var.set(startup)
         checks.append(("good" if startup else "off", "Opens at sign-in" if startup else "Doesn't open at sign-in"))
-        glyphs = {"good": ("✓", "good"), "warn": ("!", "warn"), "bad": ("✕", "failed_ink"), "off": ("○", "muted")}
+        tones = {"good": "good", "warn": "warn", "bad": "failed_ink", "off": "faint"}
         for index, (kind, text) in enumerate(checks):
-            glyph, color = glyphs[kind]
-            tk.Label(self.health_frame, text=glyph, font=(SYMBOL_FONT, 10, "bold"), background=self.colors["card"],
-                     foreground=self.colors[color], width=2).grid(row=index, column=0, sticky="w")
+            glyph, family = icon(kind)
+            tk.Label(self.health_frame, text=glyph, font=(family, 11), background=self.colors["card"],
+                     foreground=self.colors[tones[kind]], width=2).grid(row=index, column=0, sticky="w",
+                                                                         padx=(0, self.px(6)))
             tk.Label(self.health_frame, text=text, font=(FONT, 10), background=self.colors["card"],
                      foreground=self.colors["ink"], anchor="w").grid(row=index, column=1, sticky="w", pady=1)
 
@@ -2392,9 +2913,14 @@ class SmartSorterApp:
                 self._handle_auto_round(self.auto_queue.get_nowait())
         except queue.Empty:
             pass
+        if self.paused_until and time.time() >= self.paused_until:
+            self.paused_until = 0.0
+            self._start_auto_tidy()
+            self.status_var.set("Auto-tidy is back on after its pause")
         if self.tick_count % 2 == 0:
             if self.auto_tidy is not None:
                 self._refresh_auto_pill()
+            self._sync_tray()
             if self.handoff_dir is not None:
                 request = winshell.take_handoff(self.handoff_dir)
                 if request is not None:
@@ -2426,7 +2952,8 @@ class SmartSorterApp:
                 lines.append(f"...and {len(moved) - limit} more")
             title = f"Smart Sorter - {len(moved)} files sorted"
             message = "\n".join(lines)
-        notifier.notify(title, message, open_folder=moved[0].destination.parent)
+        threading.Thread(target=notifier.notify, args=(title, message),
+                         kwargs={"open_folder": moved[0].destination.parent}, name="notify", daemon=True).start()
 
     def _start_task(self, label: str, work: Callable[[], object], on_success: Callable[[object], None], *,
                     cancellable: bool = False) -> None:
@@ -2452,6 +2979,8 @@ class SmartSorterApp:
             self.status_var.set("Stopping…")
 
     def _drain_queue(self) -> None:
+        if self.closing:
+            return
         finished: tuple[str, object] | None = None
         try:
             while True:
@@ -2459,7 +2988,6 @@ class SmartSorterApp:
                 if state == "progress":
                     done, total, label = payload  # type: ignore[misc]
                     if total:
-                        self.progress.stop()
                         self.progress.configure(mode="determinate", maximum=max(1, total), value=done)
                         self.status_var.set(f"{label}  ({min(done + 1, total)} of {total})")
                     continue
@@ -2512,16 +3040,51 @@ class SmartSorterApp:
             self.apply_button.configure(state="disabled")
         else:
             self._update_selection()
+        self._sync_storage_controls()  # another task finishing must not re-enable clean-up mid-scan
+
+    def _session_ending(self) -> None:
+        """Windows is about to close the app (sign-out, or setup upgrading it).
+
+        Save now, and let the close that follows go through without asking —
+        a question nobody answers would block sign-out and the installer.
+        """
+        self.session_ending = True
+        self._save_ui_state()
 
     def close(self) -> None:
-        if self.busy:
+        """The window's close button: carry on in the notification area when there is one."""
+        if (self.tray is not None and self.tray.available and self.ui_state.close_to_tray
+                and not self.session_ending):
+            self.hide_to_tray()
+            return
+        self.quit_app()
+
+    def hide_to_tray(self) -> None:
+        self._save_ui_state()
+        self.toast.hide(animate=False)
+        self._close_find()
+        self.root.withdraw()
+        if not self.ui_state.tray_hint_shown:
+            self.ui_state.tray_hint_shown = True
+            save_state(self.state_file, self.ui_state)
+            running = self.auto_tidy is not None and self.auto_tidy.running
+            threading.Thread(target=notifier.notify, name="notify", daemon=True, args=(
+                "Smart File Organizer is still here",
+                ("Auto-tidy keeps sorting from the notification area. " if running else "")
+                + "Click its icon to open it, or right-click to pause, find a file or quit.")).start()
+
+    def quit_app(self, *, confirm: bool = True) -> None:
+        """Close the app for real (sidebar Close app, the tray's Quit, sign-out)."""
+        if self.busy and not self.session_ending:
+            self._bring_to_front()
             messagebox.showinfo("Just a moment", "Please let the current task finish before closing. "
                                                  "You can minimize the window while you wait.")
             return
         if self.auto_tidy is not None and self.auto_tidy.running:
-            if not messagebox.askyesno("Close and stop auto-tidy?",
-                                       "Auto-tidy stops while the app is closed. Close anyway?\n\n"
-                                       "Tip: minimize instead to keep it sorting."):
+            tip = ("Tip: close the window instead — the app keeps sorting from the notification area."
+                   if self.tray is not None and self.tray.available else "Tip: minimize instead to keep it sorting.")
+            if confirm and not self.session_ending and not messagebox.askyesno(
+                    "Quit and stop auto-tidy?", f"Auto-tidy stops while the app is closed. Quit anyway?\n\n{tip}"):
                 return
             self.auto_tidy.stop()
             self.ui_state.auto_tidy = True
@@ -2532,18 +3095,165 @@ class SmartSorterApp:
             self._save_ui_state()
         self.root.destroy()
 
+    # ------------------------------------------------------------------ tray
+    def _start_tray(self) -> None:
+        icon_path = Path(__file__).parent / "assets" / "organizer.ico"
+        tray = TrayIcon(icon_path, "Smart File Organizer")
+        if tray.start():
+            self.tray = tray
+            self._sync_tray()
+            self.tray_job = self.root.after(150, self._poll_tray)
+
+    def _sync_tray(self) -> None:
+        """Keep the tray's tooltip and menu in step with auto-tidy."""
+        tray = self.tray
+        if tray is None:
+            return
+        running = self.auto_tidy is not None and self.auto_tidy.running
+        paused = self.paused_until > 0 and not running
+        if paused:
+            line = f"Auto-tidy paused until {time.strftime('%H:%M', time.localtime(self.paused_until))}"
+        elif running:
+            line = "Auto-tidy on" + (f" · {self.last_auto_round}" if self.last_auto_round else "")
+        else:
+            line = "Auto-tidy off"
+        tray.set_tooltip(f"Smart File Organizer\n{line}")
+        state = (running, paused, self.busy)
+        if state == self.tray_menu_state:
+            return
+        self.tray_menu_state = state
+        tray.set_menu([
+            MenuItem("Open Smart File Organizer", "open", default=True),
+            MenuItem("Find a file…", "find"),
+            SEPARATOR,
+            MenuItem("Tidy inboxes now" if running else "Preview inboxes…", "tidy", enabled=not self.busy),
+            MenuItem("Resume auto-tidy" if paused else "Auto-tidy", "auto", checked=running),
+            MenuItem("Pause auto-tidy for 1 hour", "pause", enabled=running),
+            SEPARATOR,
+            MenuItem("Quit", "quit"),
+        ])
+
+    def _poll_tray(self) -> None:
+        self.tray_job = None
+        tray = self.tray
+        if tray is None or self.closing:
+            return
+        try:
+            while not self.closing:
+                self._tray_command(tray.commands.get_nowait())
+        except queue.Empty:
+            pass
+        if not self.closing:
+            self.tray_job = self.root.after(150, self._poll_tray)
+
+    def _tray_command(self, command: str) -> None:
+        if command == SESSION_END:
+            # Sign-out or an upgrade: save and close without asking anything.
+            if not self.closing:
+                self._session_ending()
+                self.quit_app(confirm=False)
+            return
+        running = self.auto_tidy is not None and self.auto_tidy.running
+        if command == "open":
+            self._bring_to_front()
+        elif command == "find":
+            self._bring_to_front()
+            self.open_find()
+        elif command == "tidy":
+            if running and self.auto_tidy is not None:
+                self.auto_tidy.poke()
+                self.status_var.set("Checking your inbox folders now…")
+            elif not self.busy:
+                self._bring_to_front()
+                self._show_page("plan")
+                self.folder_var.set("")
+                self.preview()
+        elif command == "auto":
+            if running:
+                self._set_auto_tidy(False)
+            else:
+                if self.paused_until <= 0:
+                    self._bring_to_front()  # turning it on asks first
+                self._set_auto_tidy(True)
+        elif command == "pause":
+            self.pause_auto_tidy(3600)
+        elif command == "quit":
+            self.quit_app(confirm=False)
+        self._sync_tray()
+
+    # ------------------------------------------------------------------ find
+    def _find_open(self) -> bool:
+        try:
+            return self.find_dialog is not None and bool(self.find_dialog.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def open_find(self, query: str | None = None) -> None:
+        """Ctrl+K: search every file the organizer has moved."""
+        if self._find_open():
+            self.find_dialog.focus_search(query)  # type: ignore[union-attr]
+            return
+        self.find_dialog = FindDialog(self.root, self.colors, load=self._find_trails, on_reveal=winshell.reveal,
+                                      on_open=winshell.open_path, on_put_back=self._put_back, query=query or "")
+
+    def _close_find(self) -> None:
+        if self._find_open():
+            self.find_dialog.cancel()  # type: ignore[union-attr]
+        self.find_dialog = None
+
+    def _find_trails(self) -> list[locate.Trail]:
+        """The history replayed into file trails, rebuilt only when the log changes."""
+        if self.settings is None:
+            return []
+        try:
+            stat = self.settings.log_file.stat()
+        except OSError:
+            return []
+        key = (stat.st_mtime_ns, stat.st_size)
+        if self.find_cache is None or self.find_cache[0] != key:
+            self.find_cache = (key, locate.build_index(Organizer(self.settings).records()))
+        return self.find_cache[1]
+
+    def _put_back(self, trail: locate.Trail) -> str:
+        if self.settings is None:
+            return "Settings aren't loaded."
+        if self.busy:
+            return "Busy with another task — try again in a moment."
+        try:
+            with self.fs_lock:
+                count, warnings = Organizer(self.settings).undo_operations([trail.operation_id])
+        except OSError as exc:
+            return f"Couldn't put it back: {exc}"
+        self._files_changed()
+        if count:
+            self.status_var.set(f"Put {trail.name} back where it was")
+            return f"✓  {trail.name} is back where it was before it was moved."
+        return warnings[0] if warnings else "There was nothing to put back."
+
     def _cancel_timers(self) -> None:
         """Stop background loops so nothing fires into a destroyed window."""
         if self.auto_tidy is not None:
             self.auto_tidy.stop()
-        for job in (self.tick_id, self.search_job, self.chart_job):
+        self.closing = True
+        if self.tray is not None:
+            self.tray.stop()
+            self.tray = None
+        for job in (self.tick_id, self.search_job, self.chart_job, self.folders_job, self.fade_job, self.tray_job,
+                    self.topmost_job):
             if job:
                 try:
                     self.root.after_cancel(job)
                 except tk.TclError:
                     pass
-        self.tick_id = self.search_job = self.chart_job = None
-        self.toast.hide()
+        self.tick_id = self.search_job = self.chart_job = self.folders_job = self.fade_job = self.tray_job = None
+        self.topmost_job = None
+        self.toast.hide(animate=False)
+        self.progress.stop()
+        self._stop_storage()
+        self.motion.stop()
+        self.sidebar.stop()
+        for tile in self.tiles:
+            tile.stop()
 
 
 def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str | None = None,
@@ -2559,6 +3269,7 @@ def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str
     icon = Path(__file__).parent / "assets" / "organizer.ico"
     if icon.exists():
         root.iconbitmap(default=str(icon))
-    SmartSorterApp(root, config_path, handoff_dir=handoff_dir, start_folder=start_folder, background=background)
+    SmartSorterApp(root, config_path, handoff_dir=handoff_dir, start_folder=start_folder, background=background,
+                   tray=True)
     root.mainloop()
     return 0
