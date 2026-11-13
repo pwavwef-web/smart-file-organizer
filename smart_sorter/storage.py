@@ -10,6 +10,7 @@ No Tk here; the desktop app drives it through ``BackgroundScan``.
 """
 from __future__ import annotations
 
+import hashlib
 import heapq
 import os
 from collections import deque
@@ -25,9 +26,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
-from . import winshell
+from . import similar, winshell
 from .config import DEFAULT_IGNORED_EXTENSIONS, Settings
 from .organizer import Organizer, ScanCancelled, _utc_now, file_digest, partial_digest
+from .storecache import CACHE_NAME, StorageCache
 
 # st_file_attributes bits
 A_HIDDEN = 0x2
@@ -53,9 +55,11 @@ F_PLACEHOLDER = 16  # online-only: takes no space here, reading it downloads it
 F_LINK = 32         # a link to somewhere else
 F_RECALL = 64       # a folder the sync provider would fetch to list
 F_LONG = 128        # path too long for the Recycle Bin
+F_EXCLUDED = 256    # in a folder the person told the Storage page to leave alone
 
-BLOCKED = F_HIDDEN | F_PROTECTED | F_INTERNAL | F_PLACEHOLDER | F_LINK | F_LONG
+BLOCKED = F_HIDDEN | F_PROTECTED | F_INTERNAL | F_PLACEHOLDER | F_LINK | F_LONG | F_EXCLUDED
 DUPLICATE_BLOCKED = BLOCKED | F_SYNCED
+SHAPE_BLOCKED = DUPLICATE_BLOCKED  # folders never compared as whole copies
 
 INTERNAL_NAMES = frozenset({
     ".git", ".svn", ".hg", "node_modules", ".venv", "venv", "site-packages", "__pycache__", ".tox",
@@ -74,6 +78,10 @@ WALK_WORKERS = 8       # folders listed at once (listing waits on the disk, not 
 WALK_SHARE = 0.7       # the walk fills 0–70 % of the bar, hashing the rest
 GiB = 1024 ** 3
 MiB = 1024 ** 2
+MIN_FOLDER_BYTES = 5 * MiB  # smaller folders aren't worth offering as whole copies
+MAX_PHOTOS = 60_000         # the biggest this many pictures are compared for look-alikes
+FOLDER_BUDGET = 45.0        # seconds the copied-folder check may take per scan
+MAX_FOLDER_COPIES = 12      # copies of one folder compared at most
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -124,6 +132,8 @@ def lock_reason(flags: int, *, duplicate: bool = False) -> str | None:
         return "a link"
     if flags & F_PLACEHOLDER:
         return "online-only"
+    if flags & F_EXCLUDED:
+        return "in a folder you excluded"
     if flags & F_PROTECTED:
         return "Windows, program or app file"
     if flags & F_HIDDEN:
@@ -210,6 +220,8 @@ def list_drives() -> list[Drive]:
         if not kernel32.GetVolumeInformationW(root, label, 261, None, None, None, filesystem, 261):
             drives.append(Drive(root, volume_id=volume, locked=True))  # e.g. BitLocker, still locked
             continue
+        if label.value.casefold() == "google drive" or os.path.isdir(os.path.join(root, ".shortcut-targets-by-id")):
+            continue  # Google Drive for desktop's virtual drive: reading it would download everything
         try:
             usage = shutil.disk_usage(root)
         except OSError:
@@ -241,6 +253,7 @@ class Guard:
     library: str = ""
     internal_names: frozenset[str] = INTERNAL_NAMES
     protect_appdata: bool = True  # every Users\<name>\AppData (tests turn it off: %TEMP% lives there)
+    excluded: frozenset[str] = frozenset()  # folders the person excluded (sized, never offered)
 
     def child_flags(self, norm: str, name_cf: str, parent_norm: str, at_root: bool) -> int | None:
         """Flags for a subfolder found while walking; None means don't go in."""
@@ -254,6 +267,8 @@ class Guard:
                 flags |= F_PROTECTED
         if norm in self.protected:
             flags |= F_PROTECTED
+        if norm in self.excluded:
+            flags |= F_EXCLUDED
         if norm in self.synced:
             flags |= F_SYNCED
         if name_cf in self.internal_names:
@@ -278,6 +293,8 @@ class Guard:
                 flags |= F_PROTECTED
         if any(_within(norm, base) for base in self.protected) or norm in self.protected_files:
             flags |= F_PROTECTED
+        if any(_within(norm, base) for base in self.excluded):
+            flags |= F_EXCLUDED
         if any(_within(norm, base) for base in self.synced):
             flags |= F_SYNCED
         if any(part in self.internal_names for part in parts):
@@ -290,8 +307,11 @@ class Guard:
 
     def file_flags(self, path: str) -> int:
         norm = _norm(path)
-        return F_PROTECTED if norm in self.protected_files or any(
+        flags = F_PROTECTED if norm in self.protected_files or any(
             _within(norm, base) for base in self.protected) else 0
+        if any(_within(norm, base) for base in self.excluded):
+            flags |= F_EXCLUDED
+        return flags
 
     def in_inbox(self, norm: str) -> bool:
         return any(_within(norm, base) for base in self.inboxes)
@@ -316,11 +336,12 @@ def default_guard(settings: Settings, *, config_path: Path | str | None = None,
     if local:
         own += [os.path.join(local, "Smart File Organizer"), os.path.join(local, "Programs", "Smart File Organizer")]
     protected |= {_norm(path) for path in own}
-    files = {_norm(str(settings.log_file))}
+    files = {_norm(str(settings.log_file)), _norm(str(Path(settings.log_file).parent / CACHE_NAME))}
     if config_path is not None:
         config = Path(config_path)
         files |= {_norm(str(config)), _norm(str(config.with_suffix(config.suffix + ".bak"))),
-                  _norm(str(config.parent / "ui-state.json"))}
+                  _norm(str(config.parent / "ui-state.json")), _norm(str(config.parent / "storage-state.json")),
+                  _norm(str(config.parent / "google-drive.bin"))}
     synced = {_norm(path) for path in from_env("OneDrive", "OneDriveConsumer", "OneDriveCommercial")}
     try:
         bases = Organizer(settings)._sorting_bases()
@@ -329,9 +350,11 @@ def default_guard(settings: Settings, *, config_path: Path | str | None = None,
     library = _norm(str(settings.library_root))
     preferred = tuple(dict.fromkeys([library, *(_norm(str(base)) for base in bases)]))
     parked = (_norm(str(settings.locations.get("Library", settings.library_root) / "Duplicates")),)
+    storage_settings = getattr(settings, "storage", None)
+    excluded = frozenset(_norm(str(path)) for path in getattr(storage_settings, "exclude", ()))
     return Guard(skip_walk=frozenset(skip), protected=frozenset(protected), protected_files=frozenset(files),
                  synced=frozenset(synced), inboxes=tuple(_norm(str(path)) for path in settings.inbox_folders),
-                 preferred=preferred, parked=parked, library=library)
+                 preferred=preferred, parked=parked, library=library, excluded=excluded)
 
 
 # --------------------------------------------------------------------------- results
@@ -443,6 +466,121 @@ class DuplicateGroup:
         return replace(self, copies=tuple(choose_keeper(left, guard)), chosen=False)
 
 
+@dataclass(frozen=True)
+class FolderInfo:
+    """A whole folder, as the duplicate-folder finder and clean-up see it."""
+    path: str
+    size: int          # bytes on disk
+    length: int        # total length of its files
+    files: int
+    newest_ns: int     # the newest file change inside
+    flags: int
+
+    @property
+    def name(self) -> str:
+        return os.path.basename(self.path.rstrip("\\/"))
+
+    @property
+    def folder(self) -> str:
+        return os.path.dirname(self.path.rstrip("\\/"))
+
+    @property
+    def modified(self) -> float:
+        return self.newest_ns / 1e9
+
+    @property
+    def signature(self) -> tuple[int, int, int]:
+        return self.length, self.files, self.newest_ns
+
+    def locked(self, *, duplicate: bool = False) -> str | None:
+        return lock_reason(self.flags, duplicate=duplicate)
+
+
+@dataclass(frozen=True)
+class DuplicateFolders:
+    """Folders whose files are the same (names, sizes and contents)."""
+    copies: tuple[FolderInfo, ...]  # the keeper first
+    chosen: bool = False
+
+    @property
+    def keeper(self) -> FolderInfo:
+        return self.copies[0]
+
+    @property
+    def size(self) -> int:
+        return self.keeper.size
+
+    @property
+    def extras(self) -> tuple[FolderInfo, ...]:
+        return tuple(copy for copy in self.copies[1:] if copy.locked(duplicate=True) is None)
+
+    @property
+    def reclaimable(self) -> int:
+        return sum(copy.size for copy in self.extras)
+
+    def keep(self, path: str) -> "DuplicateFolders":
+        target = _norm(path)
+        for copy in self.copies:
+            if _norm(copy.path) == target:
+                return replace(self, copies=(copy, *(other for other in self.copies if other is not copy)),
+                               chosen=True)
+        return self
+
+    def without(self, gone: Callable[[str], bool], guard: Guard) -> "DuplicateFolders | None":
+        left = [copy for copy in self.copies if not gone(_norm(copy.path))]
+        if len(left) < 2:
+            return None
+        if self.chosen and left[0] is self.copies[0]:
+            return replace(self, copies=tuple(left))
+        return replace(self, copies=tuple(choose_folder_keeper(left, guard)), chosen=False)
+
+
+@dataclass(frozen=True)
+class SimilarGroup:
+    """Photos that look the same; the biggest, sharpest one first."""
+    copies: tuple[FileInfo, ...]
+    prints: tuple[similar.Fingerprint, ...]  # one per copy, same order
+    chosen: bool = False
+
+    @property
+    def keeper(self) -> FileInfo:
+        return self.copies[0]
+
+    @property
+    def size(self) -> int:
+        return self.keeper.size
+
+    def dimensions(self, index: int) -> str:
+        item = self.prints[index]
+        return f"{item.width} × {item.height}"
+
+    @property
+    def extras(self) -> tuple[FileInfo, ...]:
+        return tuple(copy for copy in self.copies[1:] if copy.locked(duplicate=True) is None)
+
+    @property
+    def reclaimable(self) -> int:
+        return sum(copy.size for copy in self.extras)
+
+    def keep(self, path: str) -> "SimilarGroup":
+        target = _norm(path)
+        for index, copy in enumerate(self.copies):
+            if _norm(copy.path) == target:
+                order = [index, *(other for other in range(len(self.copies)) if other != index)]
+                return replace(self, copies=tuple(self.copies[i] for i in order),
+                               prints=tuple(self.prints[i] for i in order), chosen=True)
+        return self
+
+    def without(self, gone: Callable[[str], bool], guard: Guard) -> "SimilarGroup | None":
+        kept = [index for index, copy in enumerate(self.copies) if not gone(_norm(copy.path))]
+        if len(kept) < 2:
+            return None
+        if not (self.chosen and kept[0] == 0):
+            kept.sort(key=lambda index: photo_rank(self.copies[index], self.prints[index], guard))
+        return replace(self, copies=tuple(self.copies[i] for i in kept), prints=tuple(self.prints[i] for i in kept),
+                       chosen=self.chosen and kept[0] == 0)
+
+
 @dataclass
 class StorageReport:
     drives: list[DriveReport]
@@ -452,6 +590,10 @@ class StorageReport:
     hash_cancelled: bool = False
     finished_at: float = 0.0
     elapsed: float = 0.0
+    similar: list[SimilarGroup] = field(default_factory=list)
+    folders: list[DuplicateFolders] = field(default_factory=list)
+    photos_checked: int = 0
+    cache_hits: int = 0
 
     @property
     def scanned_bytes(self) -> int:
@@ -459,37 +601,68 @@ class StorageReport:
 
     @property
     def reclaimable(self) -> int:
-        return sum(group.reclaimable for group in self.duplicates)
+        """Space the extra exact copies take (files and whole folders)."""
+        return sum(group.reclaimable for group in self.duplicates) + sum(group.reclaimable for group in self.folders)
+
+    @property
+    def similar_reclaimable(self) -> int:
+        return sum(group.reclaimable for group in self.similar)
 
     def without(self, paths: Iterable[str], guard: Guard) -> "StorageReport":
-        """The report after ``paths`` went to the Recycle Bin."""
-        gone = {_norm(path) for path in paths}
-        if not gone:
+        """The report after ``paths`` (files or whole folders) left this PC."""
+        gone_set = {_norm(path) for path in paths}
+        if not gone_set:
             return self
-        sizes: dict[str, int] = {}
-        for info in [*self.biggest, *self.inbox_files, *(copy for group in self.duplicates for copy in group.copies)]:
+        folders = [norm for norm in gone_set if any(_norm(copy.path) == norm
+                                                    for group in self.folders for copy in group.copies)]
+
+        def gone(norm: str) -> bool:
+            return norm in gone_set or any(_within(norm, base) for base in folders)
+
+        sizes: dict[str, tuple[int, int]] = {}
+        for group in self.folders:
+            for copy in group.copies:
+                norm = _norm(copy.path)
+                if norm in gone_set:
+                    sizes[norm] = (copy.size, copy.files)
+        file_rows = [*self.biggest, *self.inbox_files, *(copy for group in self.duplicates for copy in group.copies),
+                     *(copy for group in self.similar for copy in group.copies)]
+        for info in file_rows:
             norm = _norm(info.path)
-            if norm in gone:
-                sizes[norm] = info.size
+            if norm in gone_set and not any(_within(norm, base) for base in folders):
+                sizes[norm] = (info.size, 1)
         for report in self.drives:
-            for norm, size in sizes.items():
-                _subtract(report.tree, norm, size)
-        groups = [group.without(gone, guard) for group in self.duplicates]
-        return replace(self, biggest=[info for info in self.biggest if _norm(info.path) not in gone],
-                       inbox_files=[info for info in self.inbox_files if _norm(info.path) not in gone],
-                       duplicates=sorted((group for group in groups if group is not None),
-                                         key=lambda group: -group.reclaimable))
+            for norm, (size, count) in sizes.items():
+                _subtract(report.tree, norm, size, count)
+        groups = [group.without(gone_set, guard) if not folders else
+                  _without_files(group, gone, guard) for group in self.duplicates]
+        alike = [group.without(gone, guard) for group in self.similar]
+        whole = [group.without(gone, guard) for group in self.folders]
+        return replace(self, biggest=[info for info in self.biggest if not gone(_norm(info.path))],
+                       inbox_files=[info for info in self.inbox_files if not gone(_norm(info.path))],
+                       duplicates=_sorted_groups([group for group in groups if group is not None]),
+                       similar=sorted((group for group in alike if group is not None),
+                                      key=lambda group: (-group.reclaimable, -group.size)),
+                       folders=sorted((group for group in whole if group is not None),
+                                      key=lambda group: (-group.reclaimable, -group.size)))
 
 
-def _subtract(tree: FolderNode, norm: str, size: int) -> None:
+def _without_files(group: DuplicateGroup, gone: Callable[[str], bool], guard: Guard) -> DuplicateGroup | None:
+    return group.without({_norm(copy.path) for copy in group.copies if gone(_norm(copy.path))}, guard)
+
+
+def _subtract(tree: FolderNode, norm: str, size: int, count: int = 1) -> None:
     node = tree
     if not _within(norm, _norm(node.path)):
         return
     while True:
         node.size = max(0, node.size - size)
-        node.files = max(0, node.files - 1)
+        node.files = max(0, node.files - count)
         following = next((child for child in node.children if _within(norm, _norm(child.path))), None)
         if following is None:
+            return
+        if _norm(following.path) == norm:  # tree nodes are folders: a whole folder went
+            node.children.remove(following)
             return
         node = following
 
@@ -513,10 +686,22 @@ def _list_dir(path: str) -> list[os.DirEntry] | None:
         return None
 
 
+class _Shape:
+    """What one folder holds, by name and size, while the walk is inside it."""
+    __slots__ = ("parts", "length", "newest", "ok")
+
+    def __init__(self) -> None:
+        self.parts: list[tuple[str, str, int, str]] = []
+        self.length = 0
+        self.newest = 0
+        self.ok = True
+
+
 class _Walker:
     def __init__(self, guard: Guard, *, top_n: int, min_dup_bytes: int, expected: int,
                  publish: Callable[[ScanProgress], None], should_cancel: Callable[[], bool],
-                 clock: Callable[[], float], workers: int = WALK_WORKERS) -> None:
+                 clock: Callable[[], float], workers: int = WALK_WORKERS, photos: bool = False,
+                 folders: bool = False, min_folder_bytes: int = MIN_FOLDER_BYTES) -> None:
         self.guard = guard
         self.workers = workers
         self.top_n = top_n
@@ -532,6 +717,12 @@ class _Walker:
         self.entries = 0
         self.scanned = 0
         self.prefix = "\\\\?\\" if os.name == "nt" else ""
+        self.photos = photos
+        self.images: list[FileInfo] = []
+        self.folders = folders
+        self.min_folder_bytes = min_folder_bytes
+        self.shapes: dict[int, _Shape] = {}
+        self.folder_candidates: dict[str, list[FolderInfo]] = {}
 
     def tick(self, current: str) -> None:
         if self.should_cancel():
@@ -558,6 +749,8 @@ class _Walker:
             """A folder and everything in it is counted: fold it into its parent (and up)."""
             while True:
                 parent, depth = parents.pop(id(node))
+                if self.folders:
+                    self._seal(node, parent)
                 _prune(node, depth, keep)
                 if parent is None:
                     return
@@ -618,11 +811,16 @@ class _Walker:
                state: dict) -> list[tuple[str, str, int]]:
         """Count one folder's files; return the subfolders still to read."""
         pending: list[tuple[str, str, int]] = []
+        shape = None
+        if self.folders:
+            shape = self.shapes[id(node)] = _Shape()
         if entries is None:
             node.unreadable = True
             state["unreadable"] += 1
             if len(state["examples"]) < 20:
                 state["examples"].append(node.path)
+            if shape is not None:
+                shape.ok = False
             return pending
         if _is_work_tree(entries):
             node.flags |= F_INTERNAL
@@ -636,6 +834,8 @@ class _Walker:
             try:
                 info = entry.stat(follow_symlinks=False)
             except OSError:
+                if shape is not None:
+                    shape.ok = False
                 continue
             attrs = getattr(info, "st_file_attributes", 0)
             tag = getattr(info, "st_reparse_tag", 0)
@@ -643,23 +843,30 @@ class _Walker:
             path = base + name
             if posix and entry.is_symlink():
                 state["links"] += 1
+                if shape is not None:
+                    shape.ok = False
                 continue
             is_dir = bool(attrs & A_DIRECTORY) if not posix else entry.is_dir(follow_symlinks=False)
             flags = entry_flags(attrs, tag)
             if flags & F_LINK:
                 state["links"] += 1
+                if shape is not None:
+                    shape.ok = False
                 continue
             if is_dir:
-                if flags & F_RECALL:
-                    continue
-                extra = self.guard.child_flags(os.path.normcase(path), name.casefold(), node_norm, at_root)
+                extra = None if flags & F_RECALL else \
+                    self.guard.child_flags(os.path.normcase(path), name.casefold(), node_norm, at_root)
                 if extra is None:
+                    if shape is not None:
+                        shape.ok = False
                     continue
                 pending.append((path, name, node.flags | flags | extra))
                 continue
             flags |= node.flags
             if flags & F_PLACEHOLDER:
                 size = 0
+                if shape is not None:
+                    shape.ok = False
             else:
                 size = info.st_size
                 if attrs & (A_SPARSE | A_COMPRESSED):
@@ -667,21 +874,56 @@ class _Walker:
             node.size += size
             node.files += 1
             self.scanned += size
+            if shape is not None and shape.ok:
+                shape.parts.append(("f", name.casefold(), info.st_size, ""))
+                shape.length += info.st_size
+                if info.st_mtime_ns > shape.newest:
+                    shape.newest = info.st_mtime_ns
             if size:
                 self._consider(path, size, info, attrs, flags)
         return pending
+
+    def _seal(self, node: FolderNode, parent: FolderNode | None) -> None:
+        """A folder is fully read: give it a fingerprint of names and sizes, and pass it up."""
+        shape = self.shapes.pop(id(node), None)
+        digest = ""
+        if shape is not None and shape.ok and not node.unreadable:
+            shape.parts.sort()
+            hasher = hashlib.sha1()
+            for kind, name, length, child in shape.parts:
+                hasher.update(f"{kind}\0{name}\0{length}\0{child}\n".encode("utf-8", "surrogatepass"))
+            digest = hasher.hexdigest()
+            if (parent is not None and node.files >= 2 and shape.length >= self.min_folder_bytes
+                    and not node.flags & SHAPE_BLOCKED and len(node.path) < MAX_RECYCLE_PATH):
+                self.folder_candidates.setdefault(digest, []).append(
+                    FolderInfo(node.path, node.size, shape.length, node.files, shape.newest, node.flags))
+        if parent is None:
+            return
+        above = self.shapes.get(id(parent))
+        if above is None:
+            return
+        if not digest:
+            above.ok = False
+            return
+        above.parts.append(("d", node.name.casefold(), shape.length, digest))  # type: ignore[union-attr]
+        above.length += shape.length  # type: ignore[union-attr]
+        above.newest = max(above.newest, shape.newest)  # type: ignore[union-attr]
 
     def _consider(self, path: str, size: int, info: os.stat_result, attrs: int, flags: int) -> None:
         wants_heap = len(self.heap) < self.top_n or size > self.heap[0][0]
         wants_bucket = (info.st_size >= self.min_dup_bytes and not flags & BLOCKED
                         and os.path.splitext(path)[1].casefold() not in PROGRAM_EXTENSIONS)
-        if not wants_heap and not wants_bucket:
+        wants_image = (self.photos and info.st_size >= similar.MIN_IMAGE_BYTES and not flags & BLOCKED
+                       and similar.is_picture(path) and len(path) < MAX_RECYCLE_PATH)
+        if not wants_heap and not wants_bucket and not wants_image:
             return
         if len(path) >= MAX_RECYCLE_PATH:
             flags |= F_LONG
         birth = getattr(info, "st_birthtime", None)
         record = FileInfo(path, size, info.st_size, info.st_mtime_ns, float(birth if birth is not None else 0.0),
                           attrs, flags)
+        if wants_image:
+            self.images.append(record)
         if wants_heap:
             self.serial += 1
             if len(self.heap) < self.top_n:
@@ -736,8 +978,13 @@ def choose_keeper(copies: Sequence[FileInfo], guard: Guard) -> list[FileInfo]:
 def find_duplicates(buckets: dict[int, FileInfo | list[FileInfo]], guard: Guard, *,
                     should_cancel: Callable[[], bool], publish: Callable[[ScanProgress], None],
                     clock: Callable[[], float] = time.monotonic, start_fraction: float = WALK_SHARE,
-                    ) -> tuple[list[DuplicateGroup], bool]:
-    """Groups of identical files; returns (groups, cancelled part-way)."""
+                    end_fraction: float = 1.0, cache: StorageCache | None = None,
+                    digests: dict[str, str] | None = None) -> tuple[list[DuplicateGroup], bool]:
+    """Groups of identical files; returns (groups, cancelled part-way).
+
+    ``cache`` remembers full digests between scans; ``digests`` (if given)
+    collects every full digest worked out, by normalised path.
+    """
     lists = sorted((members for members in buckets.values() if isinstance(members, list)),
                    key=lambda members: -members[0].length)
     total = sum(members[0].length * len(members) for members in lists) or 1
@@ -750,8 +997,20 @@ def find_duplicates(buckets: dict[int, FileInfo | list[FileInfo]], guard: Guard,
         now = clock()
         if now - last >= PROGRESS_EVERY:
             last = now
-            share = start_fraction + (1 - start_fraction) * min(1.0, done / total)
+            share = start_fraction + (end_fraction - start_fraction) * min(1.0, done / total)
             publish(ScanProgress("hash", share, current, done, 0))
+
+    def full_digest(info: FileInfo) -> str | None:
+        nonlocal done
+        if cache is not None:
+            known = cache.digest(info.path, info.length, info.mtime_ns)
+            if known:
+                done += info.length
+                return known
+        value = file_digest(_long(info.path), should_cancel=should_cancel, on_bytes=count)
+        if value is not None and cache is not None:
+            cache.put_digest(info.path, info.length, info.mtime_ns, value)
+        return value
 
     def count(chunk: int) -> None:
         nonlocal done
@@ -776,13 +1035,20 @@ def find_duplicates(buckets: dict[int, FileInfo | list[FileInfo]], guard: Guard,
                 unique[key] = info
             if len(unique) < 2:
                 continue
+            remembered = cache is not None and any(
+                cache.digest(info.path, info.length, info.mtime_ns) for info in unique.values())
             by_quick: dict[str, list[FileInfo]] = defaultdict(list)
-            for info in unique.values():
-                quick = partial_digest(_long(info.path))
-                if quick is None:
-                    done += length
-                    continue
-                by_quick[quick].append(info)
+            if remembered:
+                # A remembered full digest can't be compared with a quick check: settle them all in full
+                # (the remembered ones cost nothing to "read").
+                by_quick["*"] = list(unique.values())
+            else:
+                for info in unique.values():
+                    quick = partial_digest(_long(info.path))
+                    if quick is None:
+                        done += length
+                        continue
+                    by_quick[quick].append(info)
             for same in by_quick.values():
                 if len(same) < 2:
                     done += length * len(same)
@@ -790,9 +1056,11 @@ def find_duplicates(buckets: dict[int, FileInfo | list[FileInfo]], guard: Guard,
                 by_full: dict[str, list[FileInfo]] = defaultdict(list)
                 for info in same:
                     report(info.path)
-                    digest = file_digest(_long(info.path), should_cancel=should_cancel, on_bytes=count)
+                    digest = full_digest(info)
                     if digest is not None:
                         by_full[digest].append(info)
+                        if digests is not None:
+                            digests[_norm(info.path)] = digest
                 for digest, copies in by_full.items():
                     if len(copies) >= 2:
                         marked = [replace(copy, flags=copy.flags | guard.file_flags(copy.path)) for copy in copies]
@@ -805,6 +1073,220 @@ def find_duplicates(buckets: dict[int, FileInfo | list[FileInfo]], guard: Guard,
 
 def _sorted_groups(groups: list[DuplicateGroup]) -> list[DuplicateGroup]:
     return sorted(groups, key=lambda group: (-group.reclaimable, -group.size))
+
+
+# --------------------------------------------------------------------------- similar photos
+def photo_rank(info: FileInfo, item: similar.Fingerprint, guard: Guard) -> tuple:
+    """Keep the photo with the most pixels (then the biggest file, the best place, the plain name)."""
+    norm = _norm(info.path)
+    stem = os.path.splitext(os.path.basename(info.path))[0]
+    return (
+        -item.pixels,
+        -info.length,
+        any(_within(norm, base) for base in guard.parked),
+        not any(_within(norm, base) for base in guard.preferred),
+        guard.in_inbox(norm),
+        bool(COPY_NAME.search(stem)),
+        info.birth or float("inf"),
+        len(info.path),
+        norm,
+    )
+
+
+def find_similar_photos(images: Sequence[FileInfo], guard: Guard, *, should_cancel: Callable[[], bool],
+                        publish: Callable[[ScanProgress], None], clock: Callable[[], float] = time.monotonic,
+                        start_fraction: float = 0.0, end_fraction: float = 1.0, cache: StorageCache | None = None,
+                        workers: int = similar.FINGERPRINT_WORKERS, limit: int = MAX_PHOTOS,
+                        ) -> tuple[list[SimilarGroup], int, bool]:
+    """Groups of look-alike photos; returns (groups, photos compared, cancelled part-way)."""
+    chosen = sorted(images, key=lambda info: -info.length)[:limit]
+    prints: list[similar.Fingerprint | None] = [None] * len(chosen)
+    todo: list[int] = []
+    for index, info in enumerate(chosen):
+        remembered = cache.picture(info.path, info.length, info.mtime_ns) if cache is not None else None
+        if remembered is None:
+            todo.append(index)
+        elif remembered:
+            prints[index] = similar.Fingerprint.decode(remembered)
+    last = clock()
+    done = 0
+
+    def tick(position: int, path: str) -> None:
+        nonlocal last, done
+        done += 1
+        now = clock()
+        if now - last >= PROGRESS_EVERY:
+            last = now
+            share = start_fraction + (end_fraction - start_fraction) * (done / max(1, len(todo)))
+            publish(ScanProgress("photos", share, path, done, len(todo)))
+
+    paths = [_long(chosen[index].path) for index in todo]
+    fresh = similar.fingerprint_many(paths, should_cancel=should_cancel, on_done=tick, workers=workers)
+    cancelled = should_cancel()
+    for index, item in zip(todo, fresh):
+        prints[index] = item
+        if cache is not None and (item is not None or not cancelled):
+            info = chosen[index]
+            cache.put_picture(info.path, info.length, info.mtime_ns, item.encode() if item is not None else "")
+    marked = [replace(info, flags=info.flags | guard.file_flags(info.path)) for info in chosen]
+    grouped = similar.group_similar(marked, prints, rank=lambda info, item: photo_rank(info, item, guard))
+    groups = [SimilarGroup(tuple(info for info, _ in members), tuple(item for _, item in members))
+              for members in grouped]
+    groups.sort(key=lambda group: (-group.reclaimable, -group.size))
+    return groups, sum(1 for item in prints if item is not None), cancelled
+
+
+# --------------------------------------------------------------------------- duplicate folders
+def choose_folder_keeper(copies: Sequence[FolderInfo], guard: Guard) -> list[FolderInfo]:
+    """Order folder copies best-to-keep first (same thinking as ``choose_keeper``)."""
+    def rank(info: FolderInfo) -> tuple:
+        norm = _norm(info.path)
+        return (
+            info.locked(duplicate=True) is None,
+            any(_within(norm, base) for base in guard.parked),
+            not any(_within(norm, base) for base in guard.preferred),
+            guard.in_inbox(norm),
+            bool(COPY_NAME.search(info.name)),
+            len(info.path),
+            norm,
+        )
+
+    return sorted(copies, key=rank)
+
+
+def folder_files(path: str) -> list[tuple[str, str, int, int]] | None:
+    """Every file below ``path`` as (relative path casefolded, full path, length, mtime_ns).
+
+    None when something inside can't be read or is a link: such folders are
+    never treated as copies of each other.
+    """
+    found: list[tuple[str, str, int, int]] = []
+    base = path.rstrip("\\/")
+    pending = [base]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(_long(current)) as iterator:
+                entries = list(iterator)
+        except OSError:
+            return None
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            attrs = getattr(info, "st_file_attributes", 0)
+            full = os.path.join(current, entry.name)
+            if attrs & A_REPARSE and entry_flags(attrs, getattr(info, "st_reparse_tag", 0)) & F_LINK:
+                return None
+            if entry.is_symlink():
+                return None
+            if (attrs & A_DIRECTORY) if os.name == "nt" else entry.is_dir(follow_symlinks=False):
+                pending.append(full)
+                continue
+            if attrs & (A_RECALL_ON_DATA_ACCESS | A_OFFLINE):
+                return None
+            relative = os.path.relpath(full, base).casefold()
+            found.append((relative, full, info.st_size, info.st_mtime_ns))
+    found.sort()
+    return found
+
+
+def folder_signature(path: str) -> tuple[int, int, int] | None:
+    """(total length, files, newest change) of a folder now, or None if it can't be read."""
+    files = folder_files(path)
+    if files is None:
+        return None
+    return sum(item[2] for item in files), len(files), max((item[3] for item in files), default=0)
+
+
+def _content_key(files: list[tuple[str, str, int, int]], digests: dict[str, str],
+                 cache: StorageCache | None, should_cancel: Callable[[], bool]) -> str | None:
+    hasher = hashlib.sha1()
+    for relative, full, length, mtime_ns in files:
+        if should_cancel():
+            raise ScanCancelled()
+        digest = digests.get(_norm(full)) or (cache.digest(full, length, mtime_ns) if cache is not None else None)
+        if not digest and cache is not None:
+            digest = cache.quick(full, length, mtime_ns)
+        if not digest:
+            digest = partial_digest(_long(full))  # small files are read whole
+            if digest is not None and cache is not None:
+                cache.put_quick(full, length, mtime_ns, digest)
+        if digest is None:
+            return None
+        hasher.update(f"{relative}\0{length}\0{digest}\n".encode("utf-8", "surrogatepass"))
+    return hasher.hexdigest()
+
+
+def find_duplicate_folders(candidates: dict[str, list[FolderInfo]], guard: Guard, *,
+                           digests: dict[str, str], should_cancel: Callable[[], bool],
+                           publish: Callable[[ScanProgress], None], clock: Callable[[], float] = time.monotonic,
+                           start_fraction: float = 0.0, end_fraction: float = 1.0,
+                           cache: StorageCache | None = None,
+                           budget: float = FOLDER_BUDGET) -> list[DuplicateFolders]:
+    """Folders that hold the same files, top-most only (not every matching subfolder too).
+
+    The biggest possible savings are checked first; checking stops after
+    ``budget`` seconds (what's been read is cached, so the next scan goes on).
+    """
+    shared = {key: members for key, members in candidates.items() if len(members) >= 2}
+    in_groups = {_norm(member.path) for members in shared.values() for member in members}
+
+    def nested(norm: str) -> bool:
+        parent = os.path.dirname(norm)
+        while parent and parent != norm:
+            if parent in in_groups:
+                return True
+            norm, parent = parent, os.path.dirname(parent)
+        return False
+
+    groups: list[DuplicateFolders] = []
+    work = [[member for member in members if not nested(_norm(member.path))][:MAX_FOLDER_COPIES]
+            for members in shared.values()]
+    work = [members for members in work if len(members) >= 2]
+    work.sort(key=lambda members: -members[0].length * (len(members) - 1))
+    started = clock()
+    last = started - PROGRESS_EVERY  # say what's happening straight away
+    for position, members in enumerate(work):
+        if should_cancel():
+            raise ScanCancelled()
+        if clock() - started > budget:
+            break  # the rest waits for the next scan
+        now = clock()
+        if now - last >= PROGRESS_EVERY:
+            last = now
+            share = start_fraction + (end_fraction - start_fraction) * (position / max(1, len(work)))
+            publish(ScanProgress("folders", share, members[0].path, position, len(work)))
+        by_content: dict[str, list[FolderInfo]] = defaultdict(list)
+        for member in members:
+            files = folder_files(member.path)
+            if files is None:
+                continue
+            key = _content_key(files, digests, cache, should_cancel)
+            if key is not None:
+                by_content[key].append(replace(member, flags=member.flags | guard.file_flags(member.path)))
+        for copies in by_content.values():
+            if len(copies) >= 2:
+                groups.append(DuplicateFolders(tuple(choose_folder_keeper(copies, guard))))
+    groups.sort(key=lambda group: (-group.reclaimable, -group.size))
+    return groups
+
+
+def _outside_folders(groups: list[DuplicateGroup], folders: list[DuplicateFolders],
+                     guard: Guard) -> list[DuplicateGroup]:
+    """File groups with the copies that live inside a spare duplicate folder taken out
+    (the folder view clears those as a whole, so nothing is counted twice)."""
+    spare = [_norm(copy.path) for group in folders for copy in group.extras]
+    if not spare:
+        return groups
+    kept: list[DuplicateGroup] = []
+    for group in groups:
+        inside = {_norm(copy.path) for copy in group.copies if any(_within(_norm(copy.path), base) for base in spare)}
+        left = group.without(inside, guard) if inside else group
+        if left is not None:
+            kept.append(left)
+    return _sorted_groups(kept)
 
 
 # --------------------------------------------------------------------------- inboxes
@@ -902,28 +1384,73 @@ def old_files(files: Iterable[FileInfo], *, older_than_days: int, now: float | N
 
 # --------------------------------------------------------------------------- the whole scan
 def scan(drives: Sequence[Drive], *, guard: Guard, settings: Settings | None = None, top_n: int = 500,
-         min_dup_bytes: int = MiB, on_progress: Callable[[ScanProgress], None] | None = None,
+         min_dup_bytes: int | None = None, on_progress: Callable[[ScanProgress], None] | None = None,
          should_cancel: Callable[[], bool] | None = None, clock: Callable[[], float] = time.monotonic,
          bin_info: Callable[[str], tuple[int, int] | None] | None = winshell.recycle_bin_info,
-         workers: int = WALK_WORKERS) -> StorageReport:
+         workers: int = WALK_WORKERS, cache: StorageCache | None = None, photos: bool | None = None,
+         folders: bool | None = None, min_folder_bytes: int = MIN_FOLDER_BYTES) -> StorageReport:
     """Walk ``drives`` (read-only) and gather everything the Storage page shows.
 
     Cancelling during the walk raises ScanCancelled; cancelling while
-    duplicates are being compared keeps what was found (``hash_cancelled``).
+    duplicates, photos or folders are being compared keeps what was found
+    (``hash_cancelled``). ``photos`` / ``folders`` / ``min_dup_bytes`` default
+    to the Storage settings (similar photos and duplicate folders on, 1 MB).
     """
     started = clock()
     publish = on_progress or (lambda progress: None)
     cancel = should_cancel or (lambda: False)
+    options = getattr(settings, "storage", None)
+    if min_dup_bytes is None:
+        min_dup_bytes = max(1, int(getattr(options, "min_duplicate_kb", 1024))) * 1024
+    if photos is None:
+        photos = bool(getattr(options, "similar_photos", True)) if settings is not None else False
+    if folders is None:
+        folders = bool(getattr(options, "duplicate_folders", True)) if settings is not None else False
     walker = _Walker(guard, top_n=top_n, min_dup_bytes=min_dup_bytes,
                      expected=sum(drive.used for drive in drives if not drive.locked),
-                     publish=publish, should_cancel=cancel, clock=clock, workers=workers)
+                     publish=publish, should_cancel=cancel, clock=clock, workers=workers, photos=photos,
+                     folders=folders, min_folder_bytes=min_folder_bytes)
     reports = [walker.walk(drive, bin_info=bin_info) for drive in drives if not drive.locked]
     inbox_files = scan_inboxes(settings, guard, should_cancel=cancel) if settings is not None else []
+    # The rest of the bar: exact copies, then whole folders, then photos.
+    weights = {"hash": 0.45, "folders": 0.1 if folders else 0.0, "photos": 0.45 if photos else 0.0}
+    whole = sum(weights.values())
+    hash_end = WALK_SHARE + (1 - WALK_SHARE) * weights["hash"] / whole
+    folder_end = hash_end + (1 - WALK_SHARE) * weights["folders"] / whole
     publish(ScanProgress("hash", WALK_SHARE, "Comparing look-alike files…", walker.scanned, walker.entries))
-    groups, cancelled = find_duplicates(walker.buckets, guard, should_cancel=cancel, publish=publish, clock=clock)
+    digests: dict[str, str] = {}
+    groups, cancelled = find_duplicates(walker.buckets, guard, should_cancel=cancel, publish=publish, clock=clock,
+                                        end_fraction=hash_end, cache=cache, digests=digests)
+    folder_groups: list[DuplicateFolders] = []
+    if folders and not cancelled and walker.folder_candidates:
+        try:
+            folder_groups = find_duplicate_folders(walker.folder_candidates, guard, digests=digests,
+                                                   should_cancel=cancel, publish=publish, clock=clock,
+                                                   start_fraction=hash_end, end_fraction=folder_end, cache=cache)
+        except ScanCancelled:
+            cancelled = True
+        groups = _outside_folders(groups, folder_groups, guard)
+    similar_groups: list[SimilarGroup] = []
+    photos_checked = 0
+    if photos and not cancelled and walker.images:
+        spare = [_norm(copy.path) for group in groups for copy in group.copies[1:]]
+        spare += [_norm(copy.path) for group in folder_groups for copy in group.copies[1:]]
+        spare_set = set(spare)
+        folder_spare = [_norm(copy.path) for group in folder_groups for copy in group.copies[1:]]
+        images = [info for info in walker.images if _norm(info.path) not in spare_set
+                  and not any(_within(_norm(info.path), base) for base in folder_spare)]
+        publish(ScanProgress("photos", folder_end, "Comparing photos…", 0, len(images)))
+        similar_groups, photos_checked, photo_cancel = find_similar_photos(
+            images, guard, should_cancel=cancel, publish=publish, clock=clock, start_fraction=folder_end,
+            end_fraction=1.0, cache=cache)
+        cancelled = cancelled or photo_cancel
+    if cache is not None:
+        cache.commit()
     biggest = [replace(info, flags=info.flags | guard.file_flags(info.path))
                for _, _, info in sorted(walker.heap, reverse=True)]
-    return StorageReport(reports, biggest, groups, inbox_files, cancelled, time.time(), clock() - started)
+    return StorageReport(reports, biggest, groups, inbox_files, cancelled, time.time(), clock() - started,
+                         similar=similar_groups, folders=folder_groups, photos_checked=photos_checked,
+                         cache_hits=cache.hits if cache is not None else 0)
 
 
 class BackgroundScan:
@@ -976,10 +1503,15 @@ class BackgroundScan:
 # --------------------------------------------------------------------------- clean-up
 @dataclass(frozen=True)
 class RecycleItem:
-    info: FileInfo
-    category: str               # "Duplicate", "Big file" or "Old download"
+    info: FileInfo | FolderInfo
+    category: str               # "Duplicate", "Big file", "Old download", "Similar photo", "Duplicate folder"…
     reason: str
-    keeper: FileInfo | None = None
+    keeper: FileInfo | FolderInfo | None = None
+    match: str = "identical"    # how it relates to the keeper: "identical" or "similar"
+
+    @property
+    def is_folder(self) -> bool:
+        return isinstance(self.info, FolderInfo)
 
 
 @dataclass
@@ -1001,6 +1533,30 @@ def _signature(path: str) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return info.st_size, info.st_mtime_ns, getattr(info, "st_file_attributes", 0) & SIGNATURE_ATTRS
+
+
+def current_signature(info: FileInfo | FolderInfo) -> tuple[int, int, int] | None:
+    """The same kind of signature the scan took, read again now."""
+    if isinstance(info, FolderInfo):
+        return folder_signature(info.path) if os.path.isdir(_long(info.path)) else None
+    return _signature(info.path)
+
+
+def _same_folders(mine: str, theirs: str, should_cancel: Callable[[], bool],
+                  on_bytes: Callable[[int], None] | None = None) -> str | None:
+    """None when two folders hold exactly the same files; otherwise why not."""
+    left, right = folder_files(mine), folder_files(theirs)
+    if left is None or right is None:
+        return "a folder can't be read in full"
+    if [(rel, length) for rel, _, length, _ in left] != [(rel, length) for rel, _, length, _ in right]:
+        return "the folders no longer hold the same files"
+    for (_, a, _, _), (_, b, _, _) in zip(left, right):
+        if len(a) >= MAX_RECYCLE_PATH:
+            return "a file inside has a path too long for the Recycle Bin"
+        if file_digest(_long(a), should_cancel=should_cancel, on_bytes=on_bytes) != \
+                file_digest(_long(b), should_cancel=should_cancel):
+            return "the folders are no longer identical"
+    return None
 
 
 def _drive_root(path: str) -> str:
@@ -1027,13 +1583,21 @@ def plan_recycle(items: Iterable[RecycleItem], guard: Guard, *,
         seen.add(norm)
         duplicate = item.keeper is not None
         flags = item.info.flags | guard.file_flags(item.info.path)
-        locked = replace(item.info, flags=flags).locked(duplicate=duplicate)
+        locked = replace(item.info, flags=flags).locked(duplicate=duplicate)  # type: ignore[type-var]
         if locked:
             refused.append((item, f"kept: {locked}"))
             continue
-        problem = winshell.recycle_path_problem(item.info.path)
+        problem = winshell.recycle_path_problem(item.info.path, folder=item.is_folder)
         if problem:
             refused.append((item, f"kept: {problem}"))
+            continue
+        if item.is_folder and any(other is not item and other.keeper is not None
+                                  and _within(_norm(other.keeper.path), norm) for other in items):
+            refused.append((item, "kept: a copy being kept is inside it"))
+            continue
+        if item.keeper is not None and item.is_folder and (
+                _within(_norm(item.keeper.path), norm) or _within(norm, _norm(item.keeper.path))):
+            refused.append((item, "kept: one copy is inside the other"))
             continue
         if item.keeper is not None:
             keeper = _norm(item.keeper.path)
@@ -1058,18 +1622,23 @@ def plan_recycle(items: Iterable[RecycleItem], guard: Guard, *,
 
 
 def verify_recycle(items: Iterable[RecycleItem], *, should_cancel: Callable[[], bool] = lambda: False,
+                   on_progress: Callable[[int, int, str], None] | None = None,
                    ) -> tuple[list[RecycleItem], list[tuple[RecycleItem, str]]]:
     """Re-check every file against the scan; duplicates are hashed again in full.
 
-    Runs before the file lock is taken (hashing big pairs can take a while).
-    Raises ScanCancelled if asked to stop — nothing has changed by then.
+    Whole folders are compared file by file, and similar photos are looked at
+    again. Runs before the file lock is taken (hashing big pairs can take a
+    while). Raises ScanCancelled if asked to stop — nothing has changed by then.
     """
+    items = list(items)
     ready: list[RecycleItem] = []
     refused: list[tuple[RecycleItem, str]] = []
-    for item in items:
+    for position, item in enumerate(items):
         if should_cancel():
             raise ScanCancelled()
-        signature = _signature(item.info.path)
+        if on_progress is not None:
+            on_progress(position, len(items), f"Checking {item.info.name}")
+        signature = current_signature(item.info)
         if signature is None:
             refused.append((item, "kept: it is gone"))
             continue
@@ -1077,7 +1646,7 @@ def verify_recycle(items: Iterable[RecycleItem], *, should_cancel: Callable[[], 
             refused.append((item, "kept: it changed since the scan"))
             continue
         if item.keeper is not None:
-            keeper_signature = _signature(item.keeper.path)
+            keeper_signature = current_signature(item.keeper)
             if keeper_signature is None:
                 refused.append((item, "kept: the copy being kept is gone"))
                 continue
@@ -1091,11 +1660,23 @@ def verify_recycle(items: Iterable[RecycleItem], *, should_cancel: Callable[[], 
             except OSError:
                 refused.append((item, "kept: the copies could not be compared"))
                 continue
-            mine = file_digest(_long(item.info.path), should_cancel=should_cancel)
-            theirs = file_digest(_long(item.keeper.path), should_cancel=should_cancel)
-            if mine is None or theirs is None or mine != theirs:
-                refused.append((item, "kept: the copies are no longer identical"))
-                continue
+            if item.is_folder:
+                why = _same_folders(item.info.path, item.keeper.path, should_cancel)
+                if why:
+                    refused.append((item, f"kept: {why}"))
+                    continue
+            elif item.match == "similar":
+                mine = similar.fingerprint(_long(item.info.path))
+                theirs = similar.fingerprint(_long(item.keeper.path))
+                if mine is None or theirs is None or mine.distance(theirs) > similar.KEEPER_THRESHOLD:
+                    refused.append((item, "kept: the photos no longer look alike"))
+                    continue
+            else:
+                mine = file_digest(_long(item.info.path), should_cancel=should_cancel)
+                theirs = file_digest(_long(item.keeper.path), should_cancel=should_cancel)
+                if mine is None or theirs is None or mine != theirs:
+                    refused.append((item, "kept: the copies are no longer identical"))
+                    continue
         ready.append(item)
     return ready, refused
 
@@ -1118,10 +1699,10 @@ def recycle_items(items: Sequence[RecycleItem], *, organizer: Organizer, recycle
             break
         if on_progress is not None:
             on_progress(index, len(items), item.info.path)
-        if _signature(item.info.path) != item.info.signature:
+        if current_signature(item.info) != item.info.signature:
             result.refused.append((item, "kept: it changed since the scan"))
             continue
-        if item.keeper is not None and _signature(item.keeper.path) != item.keeper.signature:
+        if item.keeper is not None and current_signature(item.keeper) != item.keeper.signature:
             result.refused.append((item, "kept: the copy being kept changed"))
             continue
         try:
@@ -1143,6 +1724,9 @@ def recycle_items(items: Sequence[RecycleItem], *, organizer: Organizer, recycle
             "keeper": item.keeper.path if item.keeper is not None else None,
             "classifier": "storage manager",
         }
+        if item.is_folder:
+            record["kind"] = "folder"
+            record["files"] = getattr(item.info, "files", 0)
         try:
             organizer.append_record(record)
         except OSError as exc:

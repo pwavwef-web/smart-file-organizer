@@ -59,7 +59,10 @@ def relative_time(value: object, *, now: datetime | None = None) -> str:
 def format_mtime(timestamp: float | None) -> str:
     if timestamp is None:
         return ""
-    return datetime.fromtimestamp(timestamp).strftime("%d %b %Y %H:%M")
+    try:
+        return datetime.fromtimestamp(timestamp).strftime("%d %b %Y %H:%M")
+    except (OSError, OverflowError, ValueError):  # dates before 1970 on Windows
+        return ""
 
 
 def batch_status(count: int, undone: int) -> str:

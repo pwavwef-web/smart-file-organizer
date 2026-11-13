@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import fnmatch
 import json
+import logging
 import os
 import re
 import shutil
@@ -18,15 +19,30 @@ from .config import Settings
 from .dates import capture_datetime
 from .destinations import RenderContext, resolve_destination, split_root
 from .extractors import extract_text
-from . import versions
+from . import fileops, versions
 from .folder_match import FolderGroup, look_alike_groups
 from .models import Classification, PlannedMove
 from .versions import CopyStack
 
 
+log = logging.getLogger(__name__)
+
 _COMPONENT_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 ProgressCallback = Callable[[int, int, Path], None]
+IN_USE = "Open in another program"
+# History log -> (size, mtime) just after this process appended a whole line.
+# Only touched while fileops.history_lock is held.
+_CLEAN_TAILS: dict[str, tuple[int, int]] = {}
+
+
+def _ends_with_newline(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            handle.seek(-1, os.SEEK_END)
+            return handle.read(1) == b"\n"
+    except OSError:
+        return False  # an extra blank line is harmless; a glued record is not
 
 
 class ScanCancelled(Exception):
@@ -120,9 +136,11 @@ def _folders_below(base: Path, depth: int) -> Iterable[Path]:
 def _remove_empty_tree(folder: Path) -> int:
     """Delete ``folder`` and the folders inside it that hold nothing at all."""
     removed = 0
-    for directory in sorted((p for p in folder.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
+    # walk_dirs never enters (or offers) a junction or symlink, so a link to
+    # a folder elsewhere is neither emptied nor removed.
+    for directory in sorted(fileops.walk_dirs(folder), key=lambda p: len(p.parts), reverse=True):
         try:
-            if not directory.is_symlink() and not any(directory.iterdir()):
+            if not any(directory.iterdir()):
                 directory.rmdir()
                 removed += 1
         except OSError:
@@ -153,11 +171,13 @@ class Organizer:
         self.last_skipped_in_place = 0
         self.last_duplicates = 0
         self.last_failures: list[tuple[PlannedMove, str]] = []
+        # Files plan() couldn't look at (a damaged photo, an odd date): (path, why).
+        self.last_plan_errors: list[tuple[Path, str]] = []
 
     def discover(self, folder: Path, *, recursive: bool, minimum_age: int = 0) -> list[Path]:
         if not folder.exists():
             return []
-        iterator: Iterable[Path] = folder.rglob("*") if recursive else folder.iterdir()
+        iterator: Iterable[Path] = fileops.walk_files(folder) if recursive else folder.iterdir()
         now = time.time()
         files: list[Path] = []
         for path in iterator:
@@ -274,21 +294,31 @@ class Organizer:
         reserved: set[Path] = set()
         self.last_skipped_in_place = 0
         self.last_duplicates = 0
+        self.last_plan_errors = []
         sources = list(paths)
         for index, source in enumerate(sources):
             if should_cancel is not None and should_cancel():
                 raise ScanCancelled()
             if on_progress is not None:
                 on_progress(index, len(sources), source)
-            source = source.resolve()
-            classification = self._review_floor(self.classifier.classify(source, extract_text(source)))
-            target = self._resolve_target(source, classification)
+            try:
+                source = source.resolve()
+                classification = self._review_floor(self.classifier.classify(source, extract_text(source)))
+                target = self._resolve_target(source, classification)
 
-            # Already sorted: destination folder is where the file already lives.
-            if target.parent == source.parent:
-                self.last_skipped_in_place += 1
+                # Already sorted: destination folder is where the file already lives.
+                if target.parent == source.parent:
+                    self.last_skipped_in_place += 1
+                    continue
+                move = self._finalize(source, classification, target, reserved)
+            except ScanCancelled:
+                raise
+            except Exception as exc:
+                # One odd file (a damaged photo, a strange date) is left where
+                # it is; it must never stop every other file from being sorted.
+                log.warning("Left %s alone: %s", source, exc, exc_info=True)
+                self.last_plan_errors.append((source, str(exc) or type(exc).__name__))
                 continue
-            move = self._finalize(source, classification, target, reserved)
             planned.append(move)
         if on_progress is not None and sources:
             on_progress(len(sources), len(sources), sources[-1])
@@ -354,22 +384,26 @@ class Organizer:
                 continue
             if not item.source.exists():
                 continue
+            if fileops.in_use(item.source):
+                # Open in another program: say so now, before an older version
+                # steps aside or a copy is made for nothing.
+                self.last_failures.append((item, IN_USE))
+                continue
             aside = self._step_aside(item, batch_id)
             destination = _available_path(item.destination)
             try:
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(item.source), str(destination))
+                fileops.move_file(item.source, destination)
             except OSError as exc:
                 # A cross-volume move copies first; never leave a stray copy
                 # behind when deleting the original failed.
-                if item.source.exists() and destination.exists():
-                    try:
-                        destination.unlink()
-                    except OSError:
-                        pass
+                reason = exc.strerror or str(exc)
+                if item.source.exists() and destination.exists() and not fileops.discard_copy(destination):
+                    reason += f" (a copy was left at {destination})"
+                    log.error("Couldn't remove the partial copy %s", destination)
                 if aside is not None:
                     self._step_back(aside)
-                self.last_failures.append((item, exc.strerror or str(exc)))
+                self.last_failures.append((item, reason))
                 continue
             if item.displace is not None and aside is None:
                 item = replace(item, note="name taken; kept both")
@@ -387,10 +421,12 @@ class Organizer:
             }
             try:
                 self._append_log(record)
-            except OSError:
+            except Exception:
                 # Never leave a moved file without an undo record: put it back
-                # before surfacing the failure so state stays consistent.
-                shutil.move(str(destination), str(item.source))
+                # (and the older version it displaced) before surfacing the failure.
+                fileops.move_file(destination, item.source)
+                if aside is not None:
+                    self._step_back(aside)
                 raise
             applied = item if destination == item.destination else replace(item, destination=destination)
             results.append(applied)
@@ -405,10 +441,10 @@ class Organizer:
         old = item.displace
         if old is None or not old.is_file() or os.path.normcase(str(old)) != os.path.normcase(str(item.destination)):
             return None
-        aside = _available_path(versions.older_versions_dir(old) / versions.stamped_name(old))
         try:
+            aside = _available_path(versions.older_versions_dir(old) / versions.stamped_name(old))
             aside.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(old), str(aside))
+            fileops.move_file(old, aside)
         except OSError:
             return None
         record = {
@@ -426,20 +462,26 @@ class Organizer:
         }
         try:
             self._append_log(record)
-        except OSError:
-            shutil.move(str(aside), str(old))
+        except Exception:
+            fileops.move_file(aside, old)
             raise
         return record
 
     def _step_back(self, record: dict[str, object]) -> None:
         """Undo a step-aside whose newer version then failed to move in."""
         try:
-            shutil.move(str(record["destination"]), str(record["source"]))
+            fileops.move_file(Path(str(record["destination"])), Path(str(record["source"])))
         except OSError:
+            log.error("Couldn't return the older version %s to %s", record["destination"], record["source"])
             return
-        self._append_log({"event": "undo", "operation_id": record["operation_id"],
-                          "batch_id": record["batch_id"], "timestamp": _utc_now(),
-                          "from": str(record["destination"]), "restored_to": str(record["source"])})
+        try:
+            self._append_log({"event": "undo", "operation_id": record["operation_id"],
+                              "batch_id": record["batch_id"], "timestamp": _utc_now(),
+                              "from": str(record["destination"]), "restored_to": str(record["source"])})
+        except Exception:
+            # It is back under its own name; an undo of this batch later just
+            # reports it as no longer in Older versions.
+            log.error("Couldn't record returning %s", record["source"], exc_info=True)
 
     def undo_last_batch(self) -> tuple[str | None, int, list[str]]:
         return self.undo_batch(None)
@@ -485,6 +527,21 @@ class Organizer:
                 where = os.path.normcase(str(later.get("destination", "")))
         return chain
 
+    @staticmethod
+    def _refilled(index: int, place: Path, records: list[dict[str, object]], undone: set[object],
+                  chain: list[dict[str, object]]) -> bool:
+        """Did a later, still-live move put a *different* file at ``place``?
+
+        A move never lands on an existing file, so a later arrival there means
+        this file had left (deleted, recycled, moved by hand) before it came.
+        """
+        key = os.path.normcase(str(place))
+        ours = {item.get("operation_id") for item in chain}
+        return any(later.get("event") == "move" and later.get("operation_id") not in undone
+                   and later.get("operation_id") not in ours
+                   and os.path.normcase(str(later.get("destination", ""))) == key
+                   for later in records[index + 1:])
+
     def _undo_records(self, batch: list[dict[str, object]], records: list[dict[str, object]],
                       undone: set[object]) -> tuple[int, list[str]]:
         positions = {id(record): index for index, record in enumerate(records)}
@@ -496,20 +553,16 @@ class Organizer:
                 continue  # already handled as part of another file's chain
             source = Path(str(record["source"]))
             destination = Path(str(record["destination"]))
-            chain = self._later_moves(positions[id(record)], records, undone) if id(record) in positions else []
+            index = positions.get(id(record))
+            chain = self._later_moves(index, records, undone) if index is not None else []
             if chain:
                 # The file moved on since (whatever sits at its old spot now is
-                # another file): bring it back from where it is now, and close
-                # the later moves so they aren't undone twice.
+                # another file): bring it back from where it is now.
                 destination = Path(str(chain[-1]["destination"]))
-                if destination.exists():
-                    for later in chain:
-                        undone.add(later.get("operation_id"))
-                        self._append_log({"event": "undo", "operation_id": later["operation_id"],
-                                          "batch_id": later.get("batch_id"), "timestamp": _utc_now(),
-                                          "status": "followed", "from": str(later.get("destination", ""))})
-            if not destination.exists():
-                warnings.append(f"Missing sorted file: {destination}")
+            replaced = index is not None and self._refilled(index, destination, records, undone, chain)
+            if replaced or not destination.exists():
+                warnings.append(f"Replaced since by another file, left alone: {destination}" if replaced
+                                else f"Missing sorted file: {destination}")
                 # Record it as handled so a file we can no longer restore does
                 # not keep this batch "live" and block undo of older batches.
                 self._append_log(
@@ -518,15 +571,35 @@ class Organizer:
                         "operation_id": record["operation_id"],
                         "batch_id": batch_id,
                         "timestamp": _utc_now(),
-                        "status": "missing",
+                        "status": "replaced" if replaced else "missing",
                         "from": str(destination),
                     }
                 )
                 undone.add(record.get("operation_id"))
                 continue
+            if fileops.in_use(destination):
+                warnings.append(f"Couldn't put back {destination.name}: it's open in another program. "
+                                "Close it and undo again.")
+                continue
             restore_to = _available_path(source)
-            restore_to.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(destination), str(restore_to))
+            try:
+                restore_to.parent.mkdir(parents=True, exist_ok=True)
+                fileops.move_file(destination, restore_to)
+            except OSError as exc:
+                # Open in another program, most likely. Leave this one sorted
+                # and live, so undoing the batch again later puts it back.
+                if destination.exists() and restore_to.exists():
+                    fileops.discard_copy(restore_to)
+                warnings.append(f"Couldn't put back {destination.name}: {exc.strerror or exc}. "
+                                "Close it and undo again.")
+                continue
+            # Only now that the file is back: close the later moves it went
+            # through, so they aren't undone twice.
+            for later in chain:
+                undone.add(later.get("operation_id"))
+                self._append_log({"event": "undo", "operation_id": later["operation_id"],
+                                  "batch_id": later.get("batch_id"), "timestamp": _utc_now(),
+                                  "status": "followed", "from": str(later.get("destination", ""))})
             self._append_log(
                 {
                     "event": "undo",
@@ -543,7 +616,8 @@ class Organizer:
 
     def history(self, limit: int = 10, *, kinds: tuple[str, ...] = ("move",)) -> list[dict[str, object]]:
         """Batches, newest first. ``kinds`` picks the events: "move" (sorts and
-        merges, the default) and/or "recycle" (Storage clean-ups)."""
+        merges, the default), "recycle" (Storage clean-ups), "clean" (deep
+        clean) and/or "offload" (moved to Google Drive)."""
         all_records = self._read_log()
         undone = {record.get("operation_id") for record in all_records if record.get("event") == "undo"}
         records = [record for record in all_records if record.get("event") in kinds]
@@ -564,8 +638,12 @@ class Organizer:
                 },
             )
             batch["timestamp"] = record.get("timestamp", batch["timestamp"])
-            batch["count"] = int(batch["count"]) + 1
-            if kind == "recycle":
+            try:
+                files = max(1, int(record.get("files", 1) or 1)) if kind == "clean" else 1
+            except (TypeError, ValueError):
+                files = 1
+            batch["count"] = int(batch["count"]) + files
+            if kind in ("recycle", "clean", "offload"):
                 try:
                     batch["bytes"] = int(batch["bytes"]) + int(record.get("size", 0) or 0)
                 except (TypeError, ValueError):
@@ -591,13 +669,14 @@ class Organizer:
 
     def newest_batch(self) -> dict[str, object] | None:
         """The batch an "undo the last thing" request means: the newest of the
-        live sort batches and the Storage clean-ups (which can't be undone here)."""
+        live sort batches and the Storage clean-ups, deep cleans and moves to
+        Google Drive (which can't be undone here)."""
         records = self._read_log()
         undone = {record.get("operation_id") for record in records if record.get("event") == "undo"}
         newest: dict[str, object] | None = None
         for record in records:
             event = record.get("event")
-            if event == "recycle" or (event == "move" and record.get("operation_id") not in undone):
+            if event in ("recycle", "clean", "offload") or (event == "move" and record.get("operation_id") not in undone):
                 newest = record
         if newest is None:
             return None
@@ -629,9 +708,9 @@ class Organizer:
         if not folder.is_dir():
             return 0
         removed = 0
-        for directory in sorted((p for p in folder.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True):
+        for directory in sorted(fileops.walk_dirs(folder), key=lambda p: len(p.parts), reverse=True):
             try:
-                if directory.is_symlink() or _is_below(directory, self.settings.library_root):
+                if _is_below(directory, self.settings.library_root):
                     continue
                 if any(directory.iterdir()):
                     continue
@@ -709,7 +788,9 @@ class Organizer:
                 reason=f"Merged look-alike folder '{other.name}' into '{keep.name}'",
                 source="folder merge",
             )
-            files = sorted((path for path in other.rglob("*") if path.is_file() and not path.is_symlink()),
+            # walk_files skips junctions and symlinks: a link to a shared folder
+            # is not part of this folder, so its files are never pulled in.
+            files = sorted((path for path in fileops.walk_files(other) if not path.is_symlink()),
                            key=lambda path: str(path).casefold())
             for source in files:
                 moves.append(self._finalize(source, classification, keep / source.relative_to(other), reserved))
@@ -737,17 +818,48 @@ class Organizer:
 
     def _append_log(self, record: dict[str, object]) -> None:
         self.settings.log_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.settings.log_file.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        newline = os.linesep.encode("ascii")  # same line endings as the text-mode writes before 2.0.1
+        try:
+            line = json.dumps(record, ensure_ascii=False).encode("utf-8") + newline
+        except UnicodeEncodeError:
+            # A name with a lone surrogate (legal on NTFS, not in UTF-8):
+            # \u escapes keep the record valid and read back to the same path.
+            line = json.dumps(record, ensure_ascii=True).encode("ascii") + newline
+        path = self.settings.log_file
+        key = os.path.normcase(str(path))
+        with fileops.history_lock(path):
+            try:
+                info = path.stat()
+                signature = (info.st_size, info.st_mtime_ns)
+            except FileNotFoundError:
+                signature = (0, 0)
+            # A crash or power cut mid-write can leave a half line at the end.
+            # Start on a fresh line so this record isn't glued onto it and lost.
+            # Only peek when someone else wrote last: reading a just-written
+            # file is slow (antivirus scans it), so our own clean tail is remembered.
+            if signature[0] and _CLEAN_TAILS.get(key) != signature and not _ends_with_newline(path):
+                line = newline + line
+            with path.open("ab") as handle:
+                handle.write(line)
+            try:
+                info = path.stat()
+                _CLEAN_TAILS[key] = (info.st_size, info.st_mtime_ns)
+            except OSError:
+                _CLEAN_TAILS.pop(key, None)
 
     def _read_log(self) -> list[dict[str, object]]:
         if not self.settings.log_file.exists():
             return []
         records: list[dict[str, object]] = []
-        with self.settings.log_file.open("r", encoding="utf-8") as handle:
+        # errors="replace": one damaged line must not hide the whole history.
+        with self.settings.log_file.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
+                if not line.strip():
+                    continue
                 try:
-                    records.append(json.loads(line))
+                    record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(record, dict):
+                    records.append(record)
         return records

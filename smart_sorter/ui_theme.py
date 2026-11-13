@@ -339,7 +339,7 @@ def apply_styles(style: ttk.Style, c: dict[str, str], scale: float = 1.0) -> Non
     for kind, (normal, hover, pressed, edge, glow, corner) in kinds.items():
         border = (bl + corner, bt + corner, br + corner, bb + corner)
         middle = (200, 40) if kind == "chip" else (300, 40)
-        for surface in ("card", "bg"):
+        for surface in ("card", "bg", "selected") if kind == "chip" else ("card", "bg"):
             def make(state: str, picture: Image.Image) -> tk.PhotoImage:
                 return sliced(f"btn-{kind}-{surface}-{state}", picture, border, c[surface], middle)
 
@@ -359,6 +359,7 @@ def apply_styles(style: ttk.Style, c: dict[str, str], scale: float = 1.0) -> Non
                        ("Mint.TButton", "mint")):
         style.layout(name, button_layout(kind, "card"))
         style.layout(f"Bg.{name}", button_layout(kind, "bg"))
+    style.layout("Selected.Small.TButton", button_layout("chip", "selected"))  # sits on a selected table row
     style.configure("TButton", background=c["card"], foreground=c["ink"], borderwidth=0, padding=p(10, 4),
                     font=(FONT, 10), anchor="center")
     style.map("TButton", foreground=[("disabled", c["disabled_ink"])])

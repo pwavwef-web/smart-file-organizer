@@ -13,7 +13,15 @@ A Windows-friendly Python organizer that previews every decision before moving a
 
 ### Windows desktop app
 
-Run `release/SmartFileOrganizer-Setup-2.0.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+Run `release/SmartFileOrganizer-Setup-2.2.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+
+New in 2.1 — a much bigger **Storage** page:
+
+- **Suggestions**: what would free the most space, biggest win first, each with one button that does it. A free-space trend says how fast a drive is filling up.
+- **Deep clean**: temporary files, browser and app caches, crash reports, unfinished downloads, old installers, empty folders and the Recycle Bin, measured in seconds.
+- **Smarter duplicates**: whole **copied folders**, and **photos that look the same** (resized, re-saved, bursts) with a side-by-side preview. A cache makes the next scan fast.
+- **Low-space alerts and a weekly check**: a notification when a drive runs low, and (optionally) a weekly clean of temporary files.
+- **Google Drive**: move big files you rarely use to Google Drive — uploaded, checked, then the copy here goes to the Recycle Bin — and bring them back any time.
 
 New in 2.0:
 
@@ -26,17 +34,25 @@ New in 2.0:
 The desktop app has eight pages, reachable from the sidebar or `Ctrl+1`…`Ctrl+8`:
 
 - **Sort plan**: pick a folder (or a quick pick), preview, then search, filter, sort and review the plan before organizing. Rows that would create a folder are marked `(new)`. Right-click a row to open it, show it in Explorer, change its category, drop it from the plan or tell the sorter to leave that kind of file alone. Moved rows stay visible with a ✓, and a banner offers **Undo** straight away.
-- **Activity**: every batch with local times, status (kept, undone, partly undone, in the Recycle Bin), search, CSV export, a per-batch file list, and undo for *any* sort batch, not just the last.
+- **Activity**: every batch with local times, status (kept, undone, partly undone, in the Recycle Bin), search, CSV export, a per-batch file list with a **Copy** button beside each path, and undo for *any* sort batch, not just the last.
 - **Folders**: look-alike folders such as `Action Plan` / `Action Plans` or `Academic` / `Academics`, grouped with the fullest one marked *keep*, and pile-ups of numbered copies (`Menu.docx`, `Menu (1).docx`, `Menu (2).docx`). Pick a different name to keep, then tidy one group or all of them: folders are merged and the newest copy keeps the plain name while the rest move to *Older versions*. Each run is one undoable batch in Activity; clashing file names get a number and nothing is deleted except folders left empty. The sidebar shows how many are waiting.
 - **Insights**: all-time totals, top categories, the last six months, how files were recognized and the busiest folders.
-- **Storage** *(beta)*: scan whole drives to see what takes the space — a usage meter per drive and a folder tree you can open level by level — plus the **biggest files**, **duplicate copies** (one copy of each is always kept) and **old downloads** you haven't touched for months. Files you choose go to the **Windows Recycle Bin** after a confirmation, so they can be restored from there, and each clean-up is listed in Activity. Windows, program and app files, anything inside a project (`.git`, `node_modules` and the like), hidden files and online-only OneDrive files are never offered. Scans are read-only and run in the background; nothing is scanned until you press *Scan drives*.
+- **Storage**: seven tabs.
+  - **Suggestions**: low-space warnings and what would free the most, each with one button: empty the Recycle Bin, clear junk, review duplicates, copied folders or similar photos, clear old downloads, move big files to Google Drive, or open Windows' own clean-up for `Windows.old`.
+  - **Overview**: a usage meter per drive, how fast free space is changing ("1.2 GB less free each day lately — full in about 40 days"), and a folder tree you can open level by level. Right-click a folder to never offer files from it.
+  - **Clean up**: temporary files, browser caches (Chrome, Edge, Firefox, Brave, Vivaldi, Opera), app caches (Discord, Slack, Teams, VS Code), crash reports, developer package caches, unfinished downloads, old installers, empty folders and the Recycle Bin. Tick what to clear. Caches and temporary files are *deleted* (apps make them again); leftovers in Downloads go to the Recycle Bin; the Recycle Bin is only emptied when you tick it. Files used in the last 3 days, read-only or system files, a temporary folder any app still has open, and a browser's cache while it's running are always left alone.
+  - **Duplicates**: exact copies, **copied folders** (every file compared) and **similar photos**, with a preview of the photo kept beside the one selected. One copy always stays.
+  - **Big files** and **Old files**: the largest files and inbox files untouched for months, to recycle or move to Google Drive.
+  - **Google Drive**: big files you haven't changed for months, and everything already moved there, with *Open in Drive* and *Bring back*.
+
+  Your own files only ever go to the **Windows Recycle Bin**, after a confirmation and a fresh re-check of each one. Every clean-up and move is listed in Activity. Windows, program and app files, anything inside a project (`.git`, `node_modules` and the like), hidden files, online-only OneDrive files and folders you excluded are never offered. Scans are read-only and run in the background.
 - **Rules**: add, edit and delete custom rules with validation, try a file to see where it would go, and browse the destination roots.
-- **Settings**: inbox folders, duplicate policy, review threshold, timing, ignore lists, notifications, Gemini, light/dark theme, auto-tidy and opening at sign-in. Saving validates first and keeps `config.json.bak`.
-- **About**: where everything is stored and a health check.
+- **Settings**: inbox folders, scheduled tidy, duplicate policy, review threshold, timing, ignore lists, notifications, Gemini, Storage (low-space alerts, the weekly check and clean, similar photos, copied folders, excluded folders, Google Drive), light/dark theme, auto-tidy and opening at sign-in. Saving validates first and keeps `config.json.bak`.
+- **About**: where everything is stored, including the app log, and a health check.
 
 The app has a glassy light and dark look with gentle motion — pages slide in, numbers count up — that follows Windows' *Animation effects* setting and can be switched off under Settings › App.
 
-Preview never moves files. **Auto-tidy** (sidebar pill or Settings) sorts new files in your inbox folders while the app is open. Press `F1` for every keyboard shortcut. See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
+Preview never moves files. **Auto-tidy** (sidebar pill or Settings) sorts new files in your inbox folders while the app is open. **Scheduled tidy** (Settings) sorts them at the days and times you pick instead. Press `F1` for every keyboard shortcut. See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
 Settings live in `%LOCALAPPDATA%\Smart File Organizer\config.json` and survive app upgrades and uninstall. Fresh installations use local classification; Gemini is disabled until configured. To import an existing checkout's settings once before launching the installed app:
 
@@ -46,13 +62,19 @@ python -c "from pathlib import Path; from smart_sorter.desktop import prepare_us
 
 Import preserves absolute destination paths and the original history file, so desktop and CLI share undo history. Existing desktop settings are never overwritten.
 
+Each installer has a `.sha256` file beside it. To check a download is intact, compare it with:
+
+```powershell
+(Get-FileHash .\release\SmartFileOrganizer-Setup-2.2.0.exe -Algorithm SHA256).Hash
+```
+
 To rebuild on Windows, create `.venv`, install `requirements-build.txt`, install [Inno Setup](https://jrsoftware.org/isdl.php), then run the script below. It finds `ISCC.exe` in `.tools\InnoSetup` or the usual install folders; pass `-InnoCompiler 'C:\path\to\ISCC.exe'` otherwise. The version comes from `smart_sorter/__init__.py`.
 
 ```powershell
 .\packaging\build.ps1
 ```
 
-Packaging follows the [PyInstaller windowed app options](https://pyinstaller.org/en/stable/usage.html). The installer output is under `release/`. The original command-line workflow remains available below.
+The build runs the whole test suite first and stops if a test fails (`-SkipTests` skips them for a local experiment, never for a release). After PyInstaller it runs the finished app with `--self-check`, which loads every module, the bundled assets and Tcl/Tk without opening a window, so a packaging mistake fails the build. Packaging follows the [PyInstaller windowed app options](https://pyinstaller.org/en/stable/usage.html). The installer and its checksum are written to `release/`. The original command-line workflow remains available below.
 
 ### From source
 
@@ -132,12 +154,41 @@ See [First run](#first-run) below for a fuller walkthrough, and [Always-on auto-
 - Existing files are never overwritten. A document arriving with the same name as a different one takes the name, and the older one moves into an `Older versions` folder beside it (one undo restores both). Photos, music, videos and generic names such as `download.jpg` become `name (1).ext` instead. Set `on_name_clash` to `number` to always number.
 - Byte-identical duplicates are detected by SHA-256 and handled by the `on_duplicate` policy instead of cluttering your folders.
 - Files already sitting in their correct destination are skipped, so the watcher never re-moves or churns sorted files.
-- Nothing is deleted outright. The only clean-up is on the Storage page, which sends files you pick to the Windows Recycle Bin after a confirmation, re-checks each file first, and never offers the last copy of a duplicate.
-- `undo` restores the most recent move batch.
+- Your own files are never deleted outright. Clearing them happens only on the Storage page, which sends files you pick to the Windows Recycle Bin after a confirmation, re-checks each file first (copies hashed again in full, folders compared file by file, photos looked at again), and never offers the last copy of a duplicate.
+- The only things deleted outright are temporary files and caches on the Storage page's *Clean up* tab, which apps make again, and the Recycle Bin when you tick it. They are deleted only inside the known temporary and cache folders, never through a link, never in or around your own folders, and never while in use. The optional weekly clean only clears temporary files and crash reports.
+- Moving a file to Google Drive uploads it and checks Google's checksum (or the copy, for Google Drive for desktop) before the copy here goes to the Recycle Bin.
+- `undo` restores the most recent move batch. If one file is open in another program, the rest go back and undoing again later finishes the job. A file whose sorted spot has since been taken by a different file is left alone rather than brought back by mistake.
+- A file open in another program is never moved. Auto-tidy tries it again later, waiting longer each time (up to 30 minutes), and leaves files you put back with undo where you put them.
+- One file that can't be read (a damaged photo, an impossible date) is left where it is and named in the app log. It never stops everything else being sorted.
+- Folder junctions and symbolic links are never followed when merging folders or scanning subfolders.
 - Shortcuts and system files (`.lnk`, `.url`, `.ini`) are ignored.
 - Dotfiles are skipped by default, and `ignore_patterns` can exclude glob-style names such as `*.bak`.
 - Optional confidence review can route weak classifications to `{Library}\Review\<Category>`.
 - Gemini sees a file only when no local keyword rule matches. The controls are in `config.json`.
+
+## Google Drive setup (optional)
+
+The Storage page can move big files you rarely use to Google Drive to free space, and bring them back.
+
+- **Google Drive for desktop** (easiest): if it's installed in *Stream* mode, Connect… offers its `My Drive` folder. Files are copied there, checked, and Drive uploads them. *Mirror* mode keeps a full copy on this PC, so it isn't offered for files on the same disk.
+- **Directly**: Google requires each app to have its own sign-in client. Create one once (about five minutes):
+  1. Open the [Google Cloud console](https://console.cloud.google.com/apis/credentials) and create a project (any name).
+  2. *APIs & Services › Library*: enable the **Google Drive API**.
+  3. *OAuth consent screen*: choose *External*, add an app name and your e-mail, then **Publish** the app. The only permission asked for is `drive.file` (the app sees only the files it creates), which doesn't need Google's review. Left in *Testing*, Google expires the sign-in after 7 days.
+  4. *Credentials › Create credentials › OAuth client ID › Desktop app*.
+  5. In the app: Storage › Google Drive › *Connect…*, paste the Client ID and Client secret, and approve in the browser.
+
+The sign-in is kept encrypted for your Windows account (`google-drive.bin` beside the settings, protected with DPAPI), never in `config.json`. Files go into a `Smart File Organizer` folder in My Drive, in the same folders they came from (`Videos\Trips\…`). *Disconnect* revokes access; files already in Drive stay there.
+
+## Storage from the command line
+
+`storage` is read-only: it reports, and the app's Storage page clears.
+
+```powershell
+python -m smart_sorter storage            # free space, junk and suggestions (a few seconds)
+python -m smart_sorter storage --scan     # also duplicates, copied folders, similar photos, big files
+python -m smart_sorter storage --scan --drive D: --json
+```
 
 ## Where files go: destination roots
 
@@ -203,6 +254,12 @@ python -m smart_sorter undo
 ## Always-on auto-sort
 
 Use the desktop app: in **Settings**, turn on **Auto-tidy** and **Open Smart File Organizer when I sign in to Windows**. The app starts minimized at sign-in and sorts new inbox files in the background, with no console window.
+
+To sort at set times instead of as files arrive, use **Settings › Scheduled tidy**: choose the days and times, such as `18:00` or `9 am, 6:30 pm`. The app does the tidying, so leave it running in the notification area and keep *Open Smart File Organizer when I sign in* on. If the PC was off or asleep at that time, it tidies once when it's next on, unless you turn that off. In the settings file:
+
+```json
+"schedule": {"enabled": true, "days": ["mon", "tue", "wed", "thu", "fri"], "times": ["09:00", "18:00"], "catch_up": true}
+```
 
 Don't also run the CLI watcher (`watch --apply`) on the same inboxes, because both would try to move the same files. If you set up the older `SmartFileOrganizer-AutoSort` logon task, turn it off:
 
@@ -297,6 +354,26 @@ python -m pip install pypdf
 ```
 
 Without it, PDFs still sort by filename, Gemini (if enabled), or extension.
+
+## Troubleshooting
+
+The desktop app keeps its own files in `%LOCALAPPDATA%\Smart File Organizer`. *About › App log* opens the log folder.
+
+| File | What it holds |
+|------|---------------|
+| `logs\app.log` | Start-up, each auto-tidy and scheduled tidy batch, files that were busy and will be retried, and any unexpected error with its details. It rolls over at 1 MB and keeps three older logs (`app.log.1`…`.3`). |
+| `logs\crash.log` | Low-level details if the app ever crashes outright. Usually empty. |
+| `desktop-error.log` | Why the app couldn't start, when it says so on screen. |
+| `config.json`, `config.json.bak` | Your settings and the copy from before the last save. |
+| `config.broken-<time>.json` | A settings file that couldn't be read. The app put back `config.json.bak` (or the defaults, keeping your history) and kept the damaged file here so nothing is lost. |
+
+Setup writes its own log to `%TEMP%\Setup Log <date> #<n>.txt`. When reporting a problem, attach `app.log` and say which version *About* shows. The log holds file paths but never file contents or your Gemini key.
+
+Tests run on GitHub Actions for every push to `main` and every pull request. Locally:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests
+```
 
 ## License
 

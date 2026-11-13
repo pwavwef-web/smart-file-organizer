@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import font as tkfont, messagebox, ttk
 from typing import Any, Callable
 
 from .destinations import validate_template
@@ -240,27 +240,52 @@ class BatchDialog(Dialog):
         self.records = records
         self.on_open = on_open
         self.on_reveal = on_reveal
+        self.copy_buttons: list[ttk.Button] = []
+        self.button_rows: list[str] = []  # the row each laid-out copy button belongs to, by position
+        self.copied: str | None = None  # the row whose button says "Copied" for a moment
+        self.copy_job: str | None = None
+        self.copied_job: str | None = None
         batch_id = str(batch.get("batch_id", ""))
-        recycled = batch.get("kind") == "recycle"
+        kind = batch.get("kind")
+        recycled = kind in ("recycle", "clean", "offload")
         kept = sum(1 for record in records if not record.get("undone"))
         ttk.Label(self.body, text=f"{len(records)} file(s) · {format_local_time(batch.get('timestamp', ''))}",
                   style="Section.TLabel").pack(anchor="w")
         ttk.Label(self.body, text=f"Batch {batch_id}", style="CardSmall.TLabel").pack(anchor="w", pady=(2, 10))
         frame = ttk.Frame(self.body, style="Card.TFrame")
         frame.pack(fill="both", expand=True)
-        columns = ("file", "category", "folder", "state")
-        self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        columns = ("file", "category", "folder", "state", "copy")
+        self.tree = ttk.Treeview(frame, columns=columns, displaycolumns=("file", "category", "folder", "copy", "state"),
+                                 show="headings", selectmode="browse")
         for column, title, width in (("file", "File", 220), ("category", "Category", 110),
-                                     ("folder", "Now in", 330), ("state", "State", 80)):
+                                     ("folder", "Now in", 330), ("copy", "", 76), ("state", "State", 80)):
             self.tree.heading(column, text=title, anchor="w")
-            self.tree.column(column, width=int(width * self.scale), minwidth=60, stretch=column == "folder")
+            self.tree.column(column, width=int(width * self.scale), minwidth=60, stretch=column == "file")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
+
+        def scrolled(first: str, last: str) -> None:
+            scroll.set(first, last)
+            self._queue_copy_buttons()
+
+        self.tree.configure(yscrollcommand=scrolled)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         for index, record in enumerate(records):
             undone = bool(record.get("undone"))
-            if recycled:
+            event = record.get("event")
+            if event == "clean":
+                values = (str(record.get("category", "")), f"{int(record.get('files', 0) or 0):,} item(s)",
+                          str(record.get("source", ""))[:200], str(record.get("destination", "Cleaned")))
+                self.tree.insert("", tk.END, iid=str(index), values=values)
+                for position, folder in enumerate(record.get("folders") or []):  # exactly which empty folders went
+                    self.tree.insert("", tk.END, iid=f"{index}-{position}", values=(
+                        Path(str(folder)).name, "Empty folder", str(Path(str(folder)).parent), "Removed"))
+                continue
+            elif event == "offload":
+                values = (Path(str(record.get("source", ""))).name, record.get("category", ""),
+                          str(record.get("destination", "Google Drive")),
+                          "In Google Drive" if record.get("local") == "recycled" else "Both kept")
+            elif recycled:
                 values = (Path(str(record.get("source", ""))).name, record.get("category", ""),
                           f"Recycle Bin (was in {Path(str(record.get('source', ''))).parent})", "Recycled")
             else:
@@ -268,26 +293,103 @@ class BatchDialog(Dialog):
                 values = (Path(str(record.get("source", ""))).name, record.get("category", ""), str(where.parent),
                           "Restored" if undone else "Sorted")
             self.tree.insert("", tk.END, iid=str(index), values=values)
+        self._fit_path_column()
         self.tree.bind("<Double-1>", lambda event: self._reveal())
+        for sequence in ("<Configure>", "<B1-Motion>", "<ButtonRelease-1>", "<<TreeviewSelect>>"):
+            self.tree.bind(sequence, self._queue_copy_buttons)  # resized, a column dragged, a row picked
         buttons = ttk.Frame(self.body, style="Card.TFrame")
         buttons.pack(fill="x", pady=(12, 0))
         ttk.Button(buttons, text="Close", command=self.cancel).pack(side="right")
-        undo = ttk.Button(buttons, text="Restore from Recycle Bin…" if recycled else "Undo this batch",
-                          command=lambda: (self.destroy(), on_undo(batch_id)))
+        undo_label ={"recycle": "Restore from Recycle Bin…", "clean": "Can it be undone?",
+                      "offload": "Bring back…"}.get(str(kind), "Undo this batch")
+        undo = ttk.Button(buttons, text=undo_label, command=lambda: (self.destroy(), on_undo(batch_id)))
         undo.pack(side="right", padx=(0, 8))
         if kept == 0 and not recycled:
             undo.state(["disabled"])
         ttk.Button(buttons, text="Show file", command=self._reveal).pack(side="left")
         ttk.Button(buttons, text="Open folder", command=self._open).pack(side="left", padx=(8, 0))
-        self.present(820, 480)
+        self.present(880, 480)
+
+    def _fit_path_column(self) -> None:
+        """Make "Now in" as wide as its longest path, so the copy buttons sit right beside the paths."""
+        font = tkfont.Font(root=self, font=ttk.Style(self).lookup("Treeview", "font"))
+        paths = {self.tree.set(iid, "folder") for iid in self.tree.get_children()}
+        wanted = max(map(font.measure, paths), default=0) + int(20 * self.scale)
+        widest = int(350 * self.scale)
+        self.tree.column("folder", width=max(int(180 * self.scale), min(wanted, widest)), stretch=wanted > widest)
+
+    def _queue_copy_buttons(self, event: tk.Event | None = None) -> None:
+        if self.copy_job is None:
+            self.copy_job = self.after_idle(self._lay_copy_buttons)
+
+    def _lay_copy_buttons(self) -> None:
+        """Lay a real button over each row in view: a Treeview cell can't hold a widget itself."""
+        self.copy_job = None
+        rows = self.tree.get_children()
+        selected = self.tree.selection()
+        self.button_rows = []
+        for iid in rows[round(self.tree.yview()[0] * len(rows)):]:
+            box = self.tree.bbox(iid, "copy")
+            if not box:
+                break
+            position = len(self.button_rows)
+            if position == len(self.copy_buttons):
+                button = ttk.Button(self.tree, style="Small.TButton", takefocus=False,
+                                    command=lambda position=position: self._copy_row(position))
+                button.bind("<MouseWheel>", lambda event: self.tree.yview_scroll(int(-event.delta / 120), "units"))
+                self.copy_buttons.append(button)
+            x, y, width, height = box
+            inset = int(2 * self.scale)
+            self.copy_buttons[position].configure(text="Copied" if iid == self.copied else "Copy",
+                                                  style="Selected.Small.TButton" if iid in selected else "Small.TButton")
+            self.copy_buttons[position].place(x=x + inset, y=y + inset, width=width - 2 * inset,
+                                              height=height - 2 * inset)
+            self.button_rows.append(iid)
+        for button in self.copy_buttons[len(self.button_rows):]:
+            button.place_forget()
+
+    def _full_path(self, iid: str) -> str:
+        """What a row's copy button copies: the file itself, not just the folder shown."""
+        row, _, folder = iid.partition("-")
+        record = self.records[int(row)]
+        if folder:  # a removed empty folder
+            return str((record.get("folders") or [""])[int(folder)])
+        elsewhere = record.get("undone") or record.get("event") in ("recycle", "offload", "clean")
+        return str(record.get("source" if elsewhere else "destination", ""))
+
+    def _copy_row(self, position: int) -> None:
+        iid = self.button_rows[position]
+        self.clipboard_clear()
+        self.clipboard_append(self._full_path(iid))
+        self.copied = iid
+        if self.copied_job is not None:
+            self.after_cancel(self.copied_job)
+        self.copied_job = self.after(1400, self._copied_over)
+        self._queue_copy_buttons()
+
+    def _copied_over(self) -> None:
+        self.copied = self.copied_job = None
+        self._queue_copy_buttons()
+
+    def destroy(self) -> None:
+        for job in (self.copy_job, self.copied_job):
+            if job is not None:
+                self.after_cancel(job)
+        self.copy_job = self.copied_job = None
+        super().destroy()
 
     def _current(self) -> Path | None:
         selection = self.tree.selection()
         if not selection:
             return None
-        record = self.records[int(selection[0])]
-        if record.get("event") == "recycle":
+        row, _, folder = selection[0].partition("-")
+        record = self.records[int(row)]
+        if folder:  # a removed empty folder: show where it was
+            return Path(str((record.get("folders") or [""])[int(folder)])).parent
+        if record.get("event") in ("recycle", "offload"):
             return Path(str(record.get("source", "")))  # shows the folder it was in
+        if record.get("event") == "clean":
+            return Path(str(record.get("source", "")).split(";")[0].strip())
         return Path(str(record.get("source" if record.get("undone") else "destination", "")))
 
     def _reveal(self) -> None:

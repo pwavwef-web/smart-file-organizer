@@ -1,9 +1,10 @@
-"""The Storage page (beta): drive overview, biggest files, duplicate copies, old downloads.
+"""The Storage page: suggestions, drive overview, deep clean, duplicates, big and old files, Google Drive.
 
 Mixed into SmartSorterApp. Scans run on their own background thread
 (``storage.BackgroundScan``) so the rest of the app stays usable while a whole
-drive is read; only clearing files goes through the app's task runner and file
-lock, like sorting does.
+drive is read; clearing or moving files goes through the app's task runner and
+file lock, like sorting does. The Clean up and Google Drive tabs live in
+``ui_cleanup`` and ``ui_cloud``.
 """
 from __future__ import annotations
 
@@ -16,17 +17,25 @@ from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Any, Callable
 
-from . import notifier, storage, winshell
+from . import notifier, similar, storage, winshell
 from .formatting import LARGE_FILE_BYTES, format_mtime, format_size, relative_time
 from .organizer import Organizer, ScanCancelled
+from .storecache import StorageCache, cache_path
+from .ui_cleanup import CleanupPanel
+from .ui_cloud import CloudPanel
 from .ui_theme import FONT, FONT_SEMI
 from .ui_widgets import EmptyState, ShimmerBar, draw_meters
 
 TABS: tuple[tuple[str, str], ...] = (
-    ("overview", "Overview"), ("biggest", "Biggest files"), ("duplicates", "Duplicates"), ("old", "Old downloads"),
+    ("suggest", "Suggestions"), ("overview", "Overview"), ("cleanup", "Clean up"), ("duplicates", "Duplicates"),
+    ("biggest", "Big files"), ("old", "Old files"), ("cloud", "Google Drive"),
 )
+SCAN_TABS = frozenset({"overview", "duplicates", "biggest", "old"})  # these need a drive scan first
+DUP_VIEWS: tuple[tuple[str, str], ...] = (("exact", "Exact copies"), ("folders", "Copied folders"),
+                                          ("similar", "Similar photos"))
 MONTHS: dict[str, str] = {"3": "3 months", "6": "6 months", "12": "1 year", "24": "2 years"}
 METER_WIDTH = 250
+PREVIEW = 136  # px, each photo in the similar-photos preview
 
 
 def _short(value: str, limit: int = 70) -> str:
@@ -46,7 +55,10 @@ def _share(size: int, whole: int) -> str:
 def _ago(timestamp: float) -> str:
     if not timestamp:
         return ""
-    return relative_time(datetime.fromtimestamp(timestamp, timezone.utc).isoformat())
+    try:
+        return relative_time(datetime.fromtimestamp(timestamp, timezone.utc).isoformat())
+    except (OSError, OverflowError, ValueError):  # dates before 1970 on Windows
+        return ""
 
 
 def _elapsed(seconds: float) -> str:
@@ -57,6 +69,8 @@ def _elapsed(seconds: float) -> str:
 def folder_note(node: storage.FolderNode) -> str:
     if node.unreadable:
         return "can't be read"
+    if node.flags & storage.F_EXCLUDED:
+        return "excluded by you"
     if node.flags & storage.F_PROTECTED:
         return "system or apps"
     if node.flags & storage.F_HIDDEN:
@@ -72,6 +86,7 @@ SHORT_REASONS = {
     "a link": "link", "online-only": "online-only", "Windows, program or app file": "system or app",
     "hidden or system file": "hidden", "part of a project or app": "project", "program file": "program",
     "path too long for the Recycle Bin": "path too long", "synced to the cloud": "synced",
+    "in a folder you excluded": "excluded",
 }
 
 
@@ -82,7 +97,7 @@ def file_note(info: storage.FileInfo) -> str:
     return "OneDrive" if info.flags & storage.F_SYNCED else ""
 
 
-class StoragePage:
+class StoragePage(CleanupPanel, CloudPanel):
     """The Storage page's state, widgets and actions (expects SmartSorterApp around it)."""
 
     # Provided by SmartSorterApp.
@@ -104,31 +119,42 @@ class StoragePage:
         self.storage_guard: storage.Guard | None = None
         self.storage_poll_job: str | None = None
         self.storage_meter_job: str | None = None
+        self.storage_wrap_job: str | None = None
         self.storage_drives: list[storage.Drive] | None = None  # read when the page is first shown
-        tab = self.ui_state.storage_tab if self.ui_state.storage_tab in dict(TABS) else "overview"
+        tab = self.ui_state.storage_tab if self.ui_state.storage_tab in dict(TABS) else "suggest"
         self.storage_tab_var = tk.StringVar(value=tab)
         months = self.ui_state.storage_months if self.ui_state.storage_months in MONTHS else "6"
         self.storage_months_var = tk.StringVar(value=MONTHS[months])
+        view = self.ui_state.storage_dup_view if self.ui_state.storage_dup_view in dict(DUP_VIEWS) else "exact"
+        self.storage_dup_view = view
+        self.storage_dup_view_var = tk.StringVar(value=dict(DUP_VIEWS)[view])
         self.storage_stat_vars: dict[str, tk.StringVar] = {}
         self.storage_rows: dict[str, dict[str, Any]] = {key: {} for key, _ in TABS}
         self.storage_lazy: dict[str, tuple[storage.FolderNode, int]] = {}
         self.storage_serial = 0
-        self.storage_buttons: list[ttk.Button] = []
+        self.storage_buttons: list[ttk.Button] = []  # need a finished scan
+        self.storage_hints: dict[str, str] = {}
+        self.storage_previews: list[Any] = []
         # Seams the tests replace so they never touch real drives or the real Recycle Bin.
         self.list_drives: Callable[[], list[storage.Drive]] = storage.list_drives
         self.guard_factory: Callable[[Any], storage.Guard] = (
             lambda settings: storage.default_guard(settings, config_path=self.config_path))
-        self.recycler: Callable[[str, int], None] = lambda path, hwnd: winshell.recycle(path, hwnd=hwnd)
+        self.recycler: Callable[[str, int], None] = (
+            lambda path, hwnd: winshell.recycle(path, hwnd=hwnd, allow_folder=True))
         self.recycle_policy: Callable[[str], tuple[bool, int | None]] = winshell.recycle_bin_policy
         self.bin_info: Callable[[str], tuple[int, int] | None] = winshell.recycle_bin_info
+        self.storage_cache_factory: Callable[[Any], StorageCache | None] = (
+            lambda settings: StorageCache(cache_path(settings)))
+        self._init_cleanup()
+        self._init_cloud()
 
     # ------------------------------------------------------------------ build
     def _build_storage_page(self, page: ttk.Frame) -> None:
         px = self.px  # type: ignore[attr-defined]
         page.rowconfigure(2, weight=1)
         header = self._page_header(page, "Room to breathe",  # type: ignore[attr-defined]
-                                   "Beta · see what fills your drives, then clear what you don't need. "
-                                   "Anything you clear goes to the Recycle Bin.")
+                                   "See what fills your drives, clear junk and copies, or move big files to "
+                                   "Google Drive. Your own files only ever go to the Recycle Bin.")
         controls = ttk.Frame(header)
         controls.grid(row=0, column=1, rowspan=2, sticky="e")
         self.storage_drives_button = ttk.Button(controls, text="Drives…", style="Bg.TButton",
@@ -145,10 +171,11 @@ class StoragePage:
         stats.grid(row=1, column=0, sticky="ew", pady=(px(10), px(2)))
         for index, (key, title, tint, icon_name, tip) in enumerate((
                 ("free", "Free space", "stat1", "storage", "Free space on the drives you scan"),
+                ("junk", "Junk & caches", "stat4", "recycle",
+                 "Temporary files, caches and leftovers you can clear on the Clean up tab"),
                 ("duplicates", "Duplicate copies", "stat3", "copies",
-                 "Space the extra copies take up. One copy of every file always stays."),
-                ("big", "Big files", "stat2", "size", "Files of 100 MB or more that you could clear"),
-                ("old", "Old downloads", "stat4", "clock", "Inbox files you haven't touched for a while"))):
+                 "Space extra copies of files and whole folders take up. One copy always stays."),
+                ("big", "Big files", "stat2", "size", "Files of 100 MB or more that you could clear or move"))):
             stats.columnconfigure(index, weight=1, uniform="sstat")
             variable = tk.StringVar(value="—")
             self.storage_stat_vars[key] = variable
@@ -158,44 +185,59 @@ class StoragePage:
         card = self._card(page, padding=px(12))  # type: ignore[attr-defined]
         card.grid(row=2, column=0, sticky="nsew")
         card.columnconfigure(0, weight=1)
-        card.rowconfigure(1, weight=1)
-        toolbar = ttk.Frame(card, style="Card.TFrame")
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, px(8)))
-        toolbar.columnconfigure(1, weight=1)
-        segments = ttk.Frame(toolbar, style="Card.TFrame")
+        card.rowconfigure(2, weight=1)
+        segments = ttk.Frame(card, style="Card.TFrame")
         segments.grid(row=0, column=0, sticky="w")
         for index, (key, title) in enumerate(TABS):
             ttk.Radiobutton(segments, text=title, value=key, variable=self.storage_tab_var,
                             style="Segment.TRadiobutton", command=self._storage_tab_changed).grid(
                 row=0, column=index, padx=(0 if index == 0 else px(4), 0))
+        toolbar = ttk.Frame(card, style="Card.TFrame")
+        toolbar.grid(row=1, column=0, sticky="ew", pady=(px(8), px(8)))
+        toolbar.columnconfigure(0, weight=1)
+        self.storage_hint = self._label(toolbar, text="", font=(FONT, 9), fg="muted",  # type: ignore[attr-defined]
+                                        anchor="w", justify="left")
+        self.storage_hint.grid(row=0, column=0, sticky="ew")
         actions = ttk.Frame(toolbar, style="Card.TFrame")
-        actions.grid(row=0, column=2, sticky="e")
+        actions.grid(row=0, column=1, sticky="e")
+        self.storage_actions_holder = actions
         self.storage_action_frames: dict[str, ttk.Frame] = {}
+        toolbar.bind("<Configure>", lambda event: self._wrap_storage_hint())
 
-        def action_row(tab: str, specs: tuple[tuple[str, Callable[[], None], str, str], ...], *,
-                       start: int = 1) -> ttk.Frame:
-            frame = ttk.Frame(actions, style="Card.TFrame")
-            for column, (title, command, style, tip) in enumerate(specs, start=start):
-                button = ttk.Button(frame, text=title, style=style, command=command)
-                button.grid(row=0, column=column, padx=(px(8), 0))
-                self._tip(button, tip)  # type: ignore[attr-defined]
-                self.storage_buttons.append(button)
-            self.storage_action_frames[tab] = frame
-            return frame
+        body = ttk.Frame(card, style="Card.TFrame")
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        self.storage_body = body
+        self.storage_views: dict[str, ttk.Frame] = {}
+        self.storage_trees: dict[str, ttk.Treeview] = {}
+        self.storage_empty: dict[str, EmptyState] = {}
 
-        action_row("overview", (("Open folder", self._storage_open, "TButton", "Open the selected folder"),))
-        action_row("biggest", (
+        self.action_row("overview", (("Open folder", self._storage_open, "TButton", "Open the selected folder"),
+                                     ("Exclude folder", self._storage_exclude_selected, "TButton",
+                                      "Never offer files from this folder for clearing or moving")))
+        self.action_row("biggest", (
             ("Show file", lambda: self._storage_reveal("biggest"), "TButton", "Show the selected file in Explorer"),
+            ("Move to Google Drive", lambda: self.offload_selected("biggest"), "TButton",
+             "Upload the selected files to Google Drive, then send the copy here to the Recycle Bin"),
             ("Recycle selected", lambda: self._recycle_selected("biggest"), "Primary.TButton",
              "Move the selected files to the Recycle Bin")))
-        action_row("duplicates", (
+        dup_row = self.action_row("duplicates", (
             ("Keep this", self._storage_keep_copy, "TButton", "Keep the selected copy instead"),
             ("Recycle extras", lambda: self._recycle_duplicates(selected=True), "TButton",
              "Recycle the extra copies in the groups you selected"),
             ("Recycle all", lambda: self._recycle_duplicates(selected=False), "Primary.TButton",
-             "Recycle every extra copy; the copy marked keep stays")))
-        old_row = action_row("old", (
+             "Recycle every extra copy; the copy marked keep stays")), start=1)
+        self.storage_dup_box = ttk.Combobox(dup_row, textvariable=self.storage_dup_view_var, state="readonly",
+                                            values=[title for _, title in DUP_VIEWS], width=22)
+        self.storage_dup_box.grid(row=0, column=0)
+        self.storage_dup_box.bind("<<ComboboxSelected>>", lambda event: self._storage_dup_view_changed())
+        self._tip(self.storage_dup_box,  # type: ignore[attr-defined]
+                  "Exact copies of files, folders that are copies of other folders, or photos that look the same")
+        old_row = self.action_row("old", (
             ("Show file", lambda: self._storage_reveal("old"), "TButton", "Show the selected file in Explorer"),
+            ("Move to Google Drive", lambda: self.offload_selected("old"), "TButton",
+             "Upload the selected files to Google Drive, then send the copy here to the Recycle Bin"),
             ("Recycle selected", lambda: self._recycle_selected("old"), "Primary.TButton",
              "Move the selected files to the Recycle Bin")), start=2)
         ttk.Label(old_row, text="Untouched for", style="CardMuted.TLabel").grid(row=0, column=0, padx=(0, px(6)))
@@ -204,36 +246,6 @@ class StoragePage:
         months.grid(row=0, column=1)
         months.bind("<<ComboboxSelected>>", lambda event: self._storage_months_changed())
         self._tip(months, "How long a file has sat untouched in your inbox folders")  # type: ignore[attr-defined]
-
-        body = ttk.Frame(card, style="Card.TFrame")
-        body.grid(row=1, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(0, weight=1)
-        self.storage_views: dict[str, ttk.Frame] = {}
-        self.storage_trees: dict[str, ttk.Treeview] = {}
-        self.storage_empty: dict[str, EmptyState] = {}
-
-        def table(tab: str, columns: tuple[tuple[str, str, int, bool, str], ...], *, tree_column: tuple[str, int] | None,
-                  select: str = "extended") -> ttk.Treeview:
-            view = ttk.Frame(body, style="Card.TFrame")
-            view.columnconfigure(0, weight=1)
-            view.rowconfigure(0, weight=1)
-            self.storage_views[tab] = view
-            tree = ttk.Treeview(view, columns=[key for key, *_ in columns],
-                                show="tree headings" if tree_column else "headings", selectmode=select, height=4)
-            if tree_column:
-                tree.heading("#0", text=tree_column[0], anchor="w")
-                tree.column("#0", width=px(tree_column[1]), minwidth=px(120), stretch=True)
-            for key, title, width, stretch, anchor in columns:
-                tree.heading(key, text=title, anchor=anchor)
-                tree.column(key, width=px(width), minwidth=px(50), stretch=stretch, anchor=anchor)
-            tree.grid(row=0, column=0, sticky="nsew")
-            scroll = ttk.Scrollbar(view, orient="vertical", command=tree.yview)
-            scroll.grid(row=0, column=1, sticky="ns")
-            tree.configure(yscrollcommand=scroll.set)
-            tree.bind("<Button-3>", lambda event, name=tab: self._storage_menu(event, name))
-            self.storage_trees[tab] = tree
-            return tree
 
         # Overview: drive meters beside a folder tree that opens level by level.
         overview = ttk.Frame(body, style="Card.TFrame")
@@ -246,6 +258,9 @@ class StoragePage:
             background="card")
         self.storage_meters.grid(row=1, column=0, sticky="nw", padx=(0, px(16)), pady=(px(6), 0))
         self.storage_meters.bind("<Configure>", lambda event: self._schedule_meter_redraw())
+        self.storage_trend = self._label(overview, text="", font=(FONT, 9), fg="muted",  # type: ignore[attr-defined]
+                                         anchor="nw", justify="left", wraplength=px(METER_WIDTH))
+        self.storage_trend.grid(row=2, column=0, sticky="nw", padx=(0, px(16)), pady=(px(6), 0))
         tree = ttk.Treeview(overview, columns=("size", "files", "share", "note"), show="tree headings",
                             selectmode="browse", height=4)
         tree.heading("#0", text="Folder", anchor="w")
@@ -254,9 +269,9 @@ class StoragePage:
                                           ("share", "Share", 60, "e"), ("note", "", 190, "w")):
             tree.heading(key, text=title, anchor=anchor)
             tree.column(key, width=px(width), minwidth=px(44), stretch=key == "note", anchor=anchor)
-        tree.grid(row=0, column=1, rowspan=2, sticky="nsew")
+        tree.grid(row=0, column=1, rowspan=3, sticky="nsew")
         scroll = ttk.Scrollbar(overview, orient="vertical", command=tree.yview)
-        scroll.grid(row=0, column=2, rowspan=2, sticky="ns")
+        scroll.grid(row=0, column=2, rowspan=3, sticky="ns")
         tree.configure(yscrollcommand=scroll.set)
         tree.bind("<<TreeviewOpen>>", lambda event: self._storage_expand())
         tree.bind("<Double-1>", lambda event: self._storage_open())
@@ -265,27 +280,46 @@ class StoragePage:
 
         file_columns = (("size", "Size", 84, False, "e"), ("modified", "Changed", 130, False, "w"),
                         ("folder", "Folder", 300, True, "w"), ("note", "", 170, False, "w"))
-        table("biggest", (("name", "File", 240, False, "w"), *file_columns), tree_column=None)
-        table("duplicates", (("size", "Size", 84, False, "e"), ("modified", "Changed", 130, False, "w"),
-                             ("folder", "Folder", 260, True, "w"), ("action", "What happens", 210, False, "w")),
-              tree_column=("Copy", 240))
-        table("old", (("name", "File", 240, False, "w"), ("size", "Size", 84, False, "e"),
-                      ("modified", "Last touched", 110, False, "w"), ("folder", "Folder", 300, True, "w"),
-                      ("note", "", 150, False, "w")), tree_column=None)
+        self.storage_table("biggest", (("name", "File", 240, False, "w"), *file_columns), tree_column=None)
+        self.storage_table("duplicates", (("size", "Size", 84, False, "e"), ("modified", "Changed", 130, False, "w"),
+                                          ("folder", "Folder", 260, True, "w"),
+                                          ("action", "What happens", 200, False, "w")),
+                           tree_column=("Copy", 240))
+        self.storage_table("old", (("name", "File", 240, False, "w"), ("size", "Size", 84, False, "e"),
+                                   ("modified", "Last touched", 110, False, "w"),
+                                   ("folder", "Folder", 300, True, "w"), ("note", "", 150, False, "w")),
+                           tree_column=None)
         for tab in ("biggest", "duplicates", "old"):
             self.storage_trees[tab].bind("<Double-1>", lambda event, name=tab: self._storage_reveal(name))
             self.storage_trees[tab].bind("<Return>", lambda event, name=tab: self._storage_reveal(name))
-            self.storage_empty[tab] = EmptyState(self.storage_views[tab], self.paint,  # type: ignore[attr-defined]
-                                                 icon_name="good", text="", scale=self.scale)  # type: ignore[attr-defined]
+        self.storage_trees["duplicates"].bind("<<TreeviewSelect>>", lambda event: self._storage_preview(), add="+")
+        # Similar photos: the selected photo beside the one being kept.
+        preview = ttk.Frame(self.storage_views["duplicates"], style="Card.TFrame")
+        preview.grid(row=0, column=2, sticky="ns", padx=(px(10), 0))
+        self.storage_preview_frame = preview
+        self.storage_preview_labels: list[tuple[tk.Label, tk.Label]] = []
+        for row, title in enumerate(("Kept", "Selected")):
+            image = self.paint(tk.Label(preview, borderwidth=0, width=px(PREVIEW), height=px(PREVIEW)),  # type: ignore[attr-defined]
+                               background="soft")
+            image.grid(row=row * 2, column=0, pady=(0 if row == 0 else px(8), px(2)))
+            caption = self._label(preview, text=title, font=(FONT, 8), fg="muted",  # type: ignore[attr-defined]
+                                  wraplength=px(PREVIEW))
+            caption.grid(row=row * 2 + 1, column=0)
+            self.storage_preview_labels.append((image, caption))
+        preview.grid_remove()
+
+        self._build_suggest_view(body)
+        self._build_cleanup_view(body)
+        self._build_cloud_view(body)
 
         self.storage_intro = EmptyState(
             body, self.paint, icon_name="storage", scale=self.scale,  # type: ignore[attr-defined]
-            text="See where your space goes\nScan your drives to find big files, duplicate copies and old "
-                 "downloads.\nNothing changes until you pick files to clear. A full drive can take a few minutes.",
-            action=("Scan drives", self.start_storage_scan))
+            text="See where your space goes\nScan your drives to find big files, duplicate copies, copied folders "
+                 "and similar photos.\nNothing changes until you pick files to clear. A full drive can take a few "
+                 "minutes.", action=("Scan drives", self.start_storage_scan))
 
         footer = ttk.Frame(card, style="Card.TFrame")
-        footer.grid(row=2, column=0, sticky="ew", pady=(px(8), 0))
+        footer.grid(row=3, column=0, sticky="ew", pady=(px(8), 0))
         footer.columnconfigure(1, weight=1)
         self.storage_progress = ShimmerBar(footer, colors=lambda: {**self.colors, "bg": self.colors["card"]},
                                            scale=self.scale, length=150)  # type: ignore[attr-defined]
@@ -302,11 +336,54 @@ class StoragePage:
         self._show_storage_tab(self.storage_tab_var.get())
         self._sync_storage_controls()
 
+    def action_row(self, tab: str, specs: tuple[tuple[str, Callable[[], None], str, str], ...], *,
+                   start: int = 1, scan_needed: bool = True) -> ttk.Frame:
+        """The buttons shown in the toolbar while ``tab`` is open."""
+        px = self.px  # type: ignore[attr-defined]
+        frame = ttk.Frame(self.storage_actions_holder, style="Card.TFrame")
+        buttons: list[ttk.Button] = []
+        for column, (title, command, style, tip) in enumerate(specs, start=start):
+            button = ttk.Button(frame, text=title, style=style, command=command)
+            button.grid(row=0, column=column, padx=(px(8), 0))
+            self._tip(button, tip)  # type: ignore[attr-defined]
+            buttons.append(button)
+        if scan_needed:
+            self.storage_buttons.extend(buttons)
+        frame.buttons = buttons  # type: ignore[attr-defined]
+        self.storage_action_frames[tab] = frame
+        return frame
+
+    def storage_table(self, tab: str, columns: tuple[tuple[str, str, int, bool, str], ...], *,
+                      tree_column: tuple[str, int] | None, select: str = "extended") -> ttk.Treeview:
+        px = self.px  # type: ignore[attr-defined]
+        view = ttk.Frame(self.storage_body, style="Card.TFrame")
+        view.columnconfigure(0, weight=1)
+        view.rowconfigure(0, weight=1)
+        self.storage_views[tab] = view
+        tree = ttk.Treeview(view, columns=[key for key, *_ in columns],
+                            show="tree headings" if tree_column else "headings", selectmode=select, height=4)
+        if tree_column:
+            tree.heading("#0", text=tree_column[0], anchor="w")
+            tree.column("#0", width=px(tree_column[1]), minwidth=px(120), stretch=True)
+        for key, title, width, stretch, anchor in columns:
+            tree.heading(key, text=title, anchor=anchor)
+            tree.column(key, width=px(width), minwidth=px(50), stretch=stretch, anchor=anchor)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(view, orient="vertical", command=tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=scroll.set)
+        tree.bind("<Button-3>", lambda event, name=tab: self._storage_menu(event, name))
+        self.storage_trees[tab] = tree
+        self.storage_empty[tab] = EmptyState(view, self.paint, icon_name="good", text="",  # type: ignore[attr-defined]
+                                             scale=self.scale)  # type: ignore[attr-defined]
+        return tree
+
     # -------------------------------------------------------------- drives
     def _storage_shown(self) -> None:
         if self.storage_drives is None:
             self._load_storage_drives()
         self._render_storage()
+        self._junk_on_show()
 
     def _load_storage_drives(self) -> None:
         try:
@@ -357,6 +434,7 @@ class StoragePage:
         self.ui_state.storage_tab = self.storage_tab_var.get()
         self.ui_state.storage_months = next((key for key, label in MONTHS.items()
                                              if label == self.storage_months_var.get()), "6")
+        self.ui_state.storage_dup_view = self.storage_dup_view
         save_state(self.state_file, self.ui_state)  # type: ignore[attr-defined]
 
     # ---------------------------------------------------------------- scan
@@ -375,12 +453,18 @@ class StoragePage:
         settings = self.settings
         guard = self.guard_factory(settings)
         bin_info = self.bin_info
+        cache_factory = self.storage_cache_factory
         self.storage_scan_guard = guard
         self.storage_scan_expected = sum(drive.used for drive in drives)
 
         def work(publish: Callable[[storage.ScanProgress], None], cancelled: Callable[[], bool]) -> storage.StorageReport:
-            return storage.scan(drives, guard=guard, settings=settings, on_progress=publish, should_cancel=cancelled,
-                                bin_info=bin_info)
+            cache = cache_factory(settings)
+            try:
+                return storage.scan(drives, guard=guard, settings=settings, on_progress=publish,
+                                    should_cancel=cancelled, bin_info=bin_info, cache=cache)
+            finally:
+                if cache is not None:
+                    cache.close()
 
         self.storage_scan = storage.BackgroundScan(work).start()
         self.storage_progress.grid()
@@ -408,6 +492,11 @@ class StoragePage:
             if progress.phase == "walk":
                 text = (f"Reading {_short(progress.current)}  ·  {format_size(progress.done_bytes)} of about "
                         f"{format_size(self.storage_scan_expected)}")
+            elif progress.phase == "photos":
+                text = (f"Comparing photos  ·  {progress.done_bytes:,} of {progress.entries:,}" if progress.entries
+                        else "Comparing photos…")
+            elif progress.phase == "folders":
+                text = "Comparing folders that look like copies…"
             else:
                 text = f"Comparing look-alike files  ·  {int(progress.fraction * 100)}%"
             self.storage_note.configure(text=text)
@@ -427,6 +516,7 @@ class StoragePage:
         elif result is not None:
             self.storage_report = result
             self.storage_guard = self.storage_scan_guard
+            self._scan_finished(result)
             self.status_var.set(f"Storage scan finished · {format_size(result.scanned_bytes)} read in "  # type: ignore[attr-defined]
                                 f"{_elapsed(result.elapsed)}")
             if self.current_page != "storage":
@@ -439,22 +529,19 @@ class StoragePage:
         report = self.storage_report
         self._update_storage_tiles()
         self._draw_storage_meters()
-        if report is None:
-            for view in self.storage_views.values():
-                view.grid_remove()
-            self.storage_intro.place(relx=0.5, rely=0.5, anchor="center")
-            if not self.storage_scanning:
-                self.storage_note.configure(text="Nothing scanned yet. Pick drives with Drives…, then Scan drives.")
-            self._sync_storage_controls()
-            return
-        self.storage_intro.place_forget()
-        self._fill_overview(report)
-        self._fill_biggest(report)
-        self._fill_duplicates(report)
-        self._fill_old(report)
+        if report is not None:
+            self._fill_overview(report)
+            self._fill_biggest(report)
+            self._fill_duplicates(report)
+            self._fill_old(report)
+        self._fill_cloud()
+        self._fill_suggestions()
         self._show_storage_tab(self.storage_tab_var.get())
         if not self.storage_scanning:
-            self._storage_idle_note(report)
+            if report is None:
+                self.storage_note.configure(text="Nothing scanned yet. Pick drives with Drives…, then Scan drives.")
+            else:
+                self._storage_idle_note(report)
         self._sync_storage_controls()
 
     def _storage_idle_note(self, report: storage.StorageReport) -> None:
@@ -465,7 +552,7 @@ class StoragePage:
         if unreadable:
             parts.append(f"{unreadable:,} folder(s) need admin rights to read")
         if report.hash_cancelled:
-            parts.append("the duplicate check was stopped early — scan again to finish it")
+            parts.append("the comparison was stopped early — scan again to finish it")
         parts.append("Windows, program and app files are never offered for clearing")
         self.storage_note.configure(text="  ·  ".join(parts))
 
@@ -473,16 +560,16 @@ class StoragePage:
         if self.storage_drives is not None:
             drives = self._selected_drives()
             self.storage_stat_vars["free"].set(format_size(sum(drive.free for drive in drives)) if drives else "—")
+        junk = self.junk_report
+        self.storage_stat_vars["junk"].set(format_size(junk.total) if junk is not None else "—")
         report = self.storage_report
         if report is None:
-            for key in ("duplicates", "big", "old"):
+            for key in ("duplicates", "big"):
                 self.storage_stat_vars[key].set("—")
             return
         self.storage_stat_vars["duplicates"].set(format_size(report.reclaimable))
         big = sum(info.size for info in report.biggest if info.size >= LARGE_FILE_BYTES and info.locked() is None)
         self.storage_stat_vars["big"].set(format_size(big))
-        self.storage_stat_vars["old"].set(format_size(sum(info.size for info in self._old_files()
-                                                          if info.locked() is None)))
 
     def _schedule_meter_redraw(self) -> None:
         if self.closing:
@@ -512,6 +599,7 @@ class StoragePage:
         elif self.storage_drives is not None:
             items = [(drive.title, drive.used, drive.total, drive.filesystem) for drive in self._selected_drives()]
         draw_meters(self.storage_meters, items, self.colors, scale=self.scale, progress=progress)  # type: ignore[attr-defined]
+        self.storage_trend.configure(text=self._trend_text())
 
     def _next_iid(self, prefix: str) -> str:
         self.storage_serial += 1
@@ -606,61 +694,212 @@ class StoragePage:
         self._fill_files("old", self._old_files(), when=lambda info: _ago(info.last_touched),
                          empty=f"Nothing older than {label}\nYour inbox folders are nice and fresh.")
 
+    # ---------------------------------------------------------- duplicates
+    def _dup_groups(self, view: str | None = None) -> list[Any]:
+        report = self.storage_report
+        if report is None:
+            return []
+        view = view or self.storage_dup_view
+        return {"exact": report.duplicates, "folders": report.folders, "similar": report.similar}[view]
+
+    def _dup_titles(self) -> list[str]:
+        titles = []
+        for key, title in DUP_VIEWS:
+            groups = self._dup_groups(key)
+            titles.append(f"{title} ({len(groups)})" if self.storage_report is not None else title)
+        return titles
+
+    def _storage_dup_view_changed(self) -> None:
+        chosen = self.storage_dup_view_var.get()
+        for (key, _), title in zip(DUP_VIEWS, self._dup_titles()):
+            if chosen == title or chosen.startswith(dict(DUP_VIEWS)[key]):
+                self.storage_dup_view = key
+        if self.storage_report is not None:
+            self._fill_duplicates(self.storage_report)
+        self._save_storage_state()
+
+    def set_dup_view(self, view: str) -> None:
+        if view in dict(DUP_VIEWS):
+            self.storage_dup_view = view
+            if self.storage_report is not None:
+                self._fill_duplicates(self.storage_report)
+            else:
+                self.storage_dup_view_var.set(dict(DUP_VIEWS)[view])
+
     def _fill_duplicates(self, report: storage.StorageReport) -> None:
         tree = self.storage_trees["duplicates"]
+        view = self.storage_dup_view
         selected = {self.storage_rows["duplicates"].get(iid) for iid in tree.selection()}
         tree.delete(*tree.get_children())
         rows = self.storage_rows["duplicates"]
         rows.clear()
         home = Path.home()
-        for index, group in enumerate(report.duplicates):
+        titles = self._dup_titles()
+        self.storage_dup_box.configure(values=titles)
+        self.storage_dup_view_var.set(titles[[key for key, _ in DUP_VIEWS].index(view)])
+        groups = self._dup_groups()
+        photos = view == "similar"
+        tree.heading("modified", text="Pixels" if photos else "Changed")
+
+        def second(group: Any, position: int, info: Any) -> str:
+            return group.dimensions(position) if photos else format_mtime(info.modified)
+
+        for index, group in enumerate(groups):
             keeper = group.keeper
             extras = group.extras
             iid = f"dup-{index}"
-            rows[iid] = (index, None)
+            rows[iid] = (view, index, None)
             summary = (f"keep · {len(extras)} extra · {format_size(group.reclaimable)}" if extras
                        else "keep · other copies locked")
-            tree.insert("", tk.END, iid=iid, open=True, text=f"  {keeper.name}", tags=("keep",), values=(
-                format_size(group.size), format_mtime(keeper.modified),
+            name = f"{keeper.name}  ·  {keeper.files:,} files" if view == "folders" else keeper.name
+            tree.insert("", tk.END, iid=iid, open=True, text=f"  {name}", tags=("keep",), values=(
+                format_size(group.size), second(group, 0, keeper),
                 notifier.friendly_folder(Path(keeper.folder), home), summary))
             for position, copy in enumerate(group.copies[1:], start=1):
                 child = f"dup-{index}-{position}"
-                rows[child] = (index, position)
+                rows[child] = (view, index, position)
                 reason = copy.locked(duplicate=True)
                 tree.insert(iid, tk.END, iid=child, text=copy.name, tags=("locked",) if reason else ("other",),
-                            values=(format_size(copy.size), format_mtime(copy.modified),
+                            values=(format_size(copy.size), second(group, position, copy),
                                     notifier.friendly_folder(Path(copy.folder), home),
                                     f"kept · {SHORT_REASONS.get(reason, reason)}" if reason
                                     else "goes to the Recycle Bin"))
         for iid, row in rows.items():
             if row in selected:
                 tree.selection_add(iid)
-        if report.hash_cancelled and not report.duplicates:
-            text = "The duplicate check was stopped\nScan again to finish comparing files."
+        if report.hash_cancelled and not groups:
+            text = "The comparison was stopped\nScan again to finish comparing files."
+        elif view == "folders":
+            text = ("No copied folders\nNo folder of 5 MB or more is an exact copy of another."
+                    if (self.settings is None or self.settings.storage.duplicate_folders)
+                    else "Copied folders aren't looked for\nSwitch it on under Settings › Storage.")
+        elif view == "similar":
+            text = ("No similar photos\nNo two photos look the same." if report.photos_checked or
+                    (self.settings is not None and self.settings.storage.similar_photos)
+                    else "Similar photos aren't looked for\nSwitch it on under Settings › Storage.")
         else:
             text = "No duplicate copies\nEvery file you could clear here is one of a kind."
-        self._toggle_empty("duplicates", not report.duplicates, text)
+        self._toggle_empty("duplicates", not groups, text)
+        if view == "similar":
+            self.storage_preview_frame.grid()
+            self._storage_preview()
+        else:
+            self.storage_preview_frame.grid_remove()
+        self._set_storage_hint()
+
+    def _storage_preview(self) -> None:
+        if self.storage_dup_view != "similar" or not hasattr(self, "storage_preview_labels"):
+            return
+        group, position = None, 0
+        for iid in self.storage_trees["duplicates"].selection()[:1]:
+            row = self.storage_rows["duplicates"].get(iid)
+            if row is not None and row[0] == "similar":
+                groups = self._dup_groups("similar")
+                if row[1] < len(groups):
+                    group, position = groups[row[1]], row[2] or 0
+        self.storage_previews.clear()
+        shown = [(0, "Kept"), (position, "Selected")] if group is not None else []
+        for (image_label, caption), slot in zip(self.storage_preview_labels, range(2)):
+            if slot >= len(shown) or (slot == 1 and shown[1][0] == 0):
+                image_label.configure(image="", text="")
+                caption.configure(text="Select a photo to compare" if slot == 0 and group is None else "")
+                continue
+            index, title = shown[slot]
+            info = group.copies[index]  # type: ignore[union-attr]
+            photo = self._thumbnail(info.path)
+            image_label.configure(image=photo or "", text="" if photo else "(can't show)")
+            caption.configure(text=f"{title} · {group.dimensions(index)} · {format_size(info.size)}")  # type: ignore[union-attr]
+
+    def _thumbnail(self, path: str) -> Any:
+        box = (self.px(PREVIEW), self.px(PREVIEW))  # type: ignore[attr-defined]
+        image = similar.thumbnail(storage._long(path), box)
+        if image is None:
+            return None
+        try:
+            from PIL import ImageTk
+
+            photo = ImageTk.PhotoImage(image, master=self.root)
+        except (ImportError, tk.TclError):
+            return None
+        self.storage_previews.append(photo)  # keep a reference while it's shown
+        return photo
 
     def _show_storage_tab(self, tab: str) -> None:
+        needs_scan = tab in SCAN_TABS and self.storage_report is None
         for key, view in self.storage_views.items():
-            if key == tab and self.storage_report is not None:
+            if key == tab and not needs_scan:
                 view.grid(row=0, column=0, sticky="nsew")
             else:
                 view.grid_remove()
+        if needs_scan:
+            self.storage_intro.place(relx=0.5, rely=0.5, anchor="center")
+            self.storage_intro.lift()
+        else:
+            self.storage_intro.place_forget()
         for key, frame in self.storage_action_frames.items():
             if key == tab:
                 frame.grid(row=0, column=0, sticky="e")
             else:
                 frame.grid_remove()
+        self._set_storage_hint()
+
+    def _set_storage_hint(self) -> None:
+        if not hasattr(self, "storage_hint"):
+            return
+        tab = self.storage_tab_var.get()
+        text = self.storage_hints.get(tab, "")
+        if not text:
+            text = {
+                "overview": "Open a folder to see what's inside. Folders marked system, project or excluded are "
+                            "never offered for clearing.",
+                "biggest": "The largest files on the scanned drives.",
+                "old": "Files that have sat in your inbox folders untouched for a while.",
+                "cleanup": "Click a row's box to tick it. Caches and temporary files are deleted — apps make them "
+                           "again; leftovers in Downloads go to the Recycle Bin.",
+                "duplicates": {"exact": "The same file in more than one place. The copy marked keep stays.",
+                               "folders": "Whole folders that hold exactly the same files. One stays.",
+                               "similar": "Photos that look the same but aren't identical — check the preview. "
+                                          "The biggest, sharpest one is kept."}.get(self.storage_dup_view, ""),
+            }.get(tab, "")
+        self.storage_hint.configure(text=text)
+        if self.storage_wrap_job is None and not self.closing:
+            self.storage_wrap_job = self.root.after_idle(self._wrap_storage_hint)
+
+    def _wrap_storage_hint(self) -> None:
+        """Keep the hint beside the tab's buttons, wrapping instead of running underneath them."""
+        self.storage_wrap_job = None
+        if self.closing:
+            return
+        try:
+            toolbar = self.storage_hint.master
+            frame = self.storage_action_frames.get(self.storage_tab_var.get())
+            used = frame.winfo_reqwidth() if frame is not None else 0
+            width = toolbar.winfo_width()
+            if width > 1:
+                self.storage_hint.configure(wraplength=max(self.px(160), width - used - self.px(16)))  # type: ignore[attr-defined]
+        except tk.TclError:
+            pass
 
     def _storage_tab_changed(self) -> None:
         self._show_storage_tab(self.storage_tab_var.get())
         self._save_storage_state()
+        if self.storage_tab_var.get() == "cleanup":
+            self._junk_on_show()
+
+    def show_storage_tab(self, tab: str) -> None:
+        """Open the Storage page on ``tab`` (e.g. from a suggestion, the tray or a notification)."""
+        if tab not in dict(TABS):
+            return
+        self.storage_tab_var.set(tab)
+        if self.current_page != "storage":
+            self._show_page("storage")  # type: ignore[attr-defined]
+        self._storage_tab_changed()
 
     def _storage_months_changed(self) -> None:
         if self.storage_report is not None:
             self._fill_old(self.storage_report)
             self._update_storage_tiles()
+            self._fill_suggestions()
         self._save_storage_state()
 
     def _sync_storage_controls(self) -> None:
@@ -678,6 +917,8 @@ class StoragePage:
         self.storage_drives_button.configure(state="disabled" if scanning else "normal")
         if self.storage_intro.button is not None:
             self.storage_intro.button.configure(state="disabled" if scanning else "normal")
+        self._sync_cleanup_controls()
+        self._sync_cloud_controls()
 
     def _apply_storage_tags(self) -> None:
         c = self.colors
@@ -687,44 +928,93 @@ class StoragePage:
             tree.tag_configure("group", font=(FONT_SEMI, 10))
             tree.tag_configure("keep", background=c["soft"], foreground=c["ink"], font=(FONT, 10, "bold"))
             tree.tag_configure("other", foreground=c["ink"])
+        self._make_check_images()
 
     # ------------------------------------------------------------- actions
     def _selected_infos(self, tab: str) -> list[storage.FileInfo]:
         rows = self.storage_rows[tab]
         return [rows[iid] for iid in self.storage_trees[tab].selection() if isinstance(rows.get(iid), storage.FileInfo)]
 
-    def _selected_copy(self) -> storage.FileInfo | None:
+    def _selected_copy(self) -> Any:
         tree = self.storage_trees["duplicates"]
-        report = self.storage_report
         for iid in tree.selection():
             row = self.storage_rows["duplicates"].get(iid)
-            if row is not None and report is not None:
-                index, position = row
-                return report.duplicates[index].copies[position or 0]
+            if row is not None:
+                view, index, position = row
+                groups = self._dup_groups(view)
+                if index < len(groups):
+                    return groups[index].copies[position or 0]
         return None
 
     def _storage_reveal(self, tab: str) -> None:
         info = self._selected_copy() if tab == "duplicates" else next(iter(self._selected_infos(tab)), None)
-        if info is not None:
+        if info is None:
+            return
+        if isinstance(info, storage.FolderInfo):
+            winshell.open_path(Path(info.path))
+        else:
             winshell.reveal(Path(info.path))
 
     def _storage_open(self) -> None:
+        node = self._selected_folder_node()
+        if node is not None:
+            winshell.open_path(Path(node.path))
+
+    def _selected_folder_node(self) -> storage.FolderNode | None:
         tree = self.storage_trees["overview"]
         node = self.storage_rows["overview"].get(tree.focus() or next(iter(tree.selection()), ""))
-        if isinstance(node, storage.FolderNode):
-            winshell.open_path(Path(node.path))
+        return node if isinstance(node, storage.FolderNode) else None
+
+    def _storage_exclude_selected(self) -> None:
+        node = self._selected_folder_node()
+        if node is None:
+            messagebox.showinfo("Exclude folder", "Select a folder in the list first.")
+            return
+        self.exclude_folder(node.path)
+
+    def exclude_folder(self, path: str) -> None:
+        """Never offer files from ``path`` for clearing or moving (saved to the settings)."""
+        from . import config_store
+
+        if storage._is_drive_root(path):
+            messagebox.showinfo("Exclude folder", "A whole drive can't be excluded. Pick a folder on it.")
+            return
+        if not messagebox.askyesno("Exclude folder", f"Never offer files in this folder for clearing or moving?\n\n"
+                                   f"{path}\n\nIts size still shows on the Overview. You can undo this under "
+                                   "Settings › Storage."):
+            return
+        try:
+            raw = config_store.read_raw(self.config_path)
+            section = raw.get("storage") if isinstance(raw.get("storage"), dict) else {}
+            excluded = [str(item) for item in section.get("exclude", [])]
+            if os.path.normcase(path) not in [os.path.normcase(item) for item in excluded]:
+                excluded.append(path)
+            raw["storage"] = {**section, "exclude": excluded}
+            config_store.save_raw(self.config_path, raw)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Exclude folder", f"The settings couldn't be saved:\n\n{exc}")
+            return
+        self._load_config_from_entry(show_errors=False)  # type: ignore[attr-defined]
+        if self.settings is not None and self.storage_report is not None:
+            guard = self.guard_factory(self.settings)
+            self.storage_guard = guard
+            self.storage_report = _rescan_flags(self.storage_report, guard)
+        self._render_storage()
+        self.toast.show(f"✓  Files in {os.path.basename(path)} won't be offered any more.",  # type: ignore[attr-defined]
+                        duration_ms=6000)
 
     def _storage_keep_copy(self) -> None:
         report = self.storage_report
         tree = self.storage_trees["duplicates"]
         picked = [self.storage_rows["duplicates"][iid] for iid in tree.selection()
                   if iid in self.storage_rows["duplicates"]]
-        if report is None or len(picked) != 1 or picked[0][1] is None:
+        if report is None or len(picked) != 1 or picked[0][2] is None:
             messagebox.showinfo("Duplicates", "Select the one copy you want to keep.")
             return
-        index, position = picked[0]
-        group = report.duplicates[index]
-        report.duplicates[index] = group.keep(group.copies[position].path)
+        view, index, position = picked[0]
+        groups = self._dup_groups(view)
+        group = groups[index]
+        groups[index] = group.keep(group.copies[position].path)
         self._fill_duplicates(report)
         self._update_storage_tiles()
         tree.selection_set(f"dup-{index}")
@@ -741,10 +1031,13 @@ class StoragePage:
                        activebackground=self.colors["selected"], activeforeground=self.colors["selected_ink"])
         off = "disabled" if self.busy or self.storage_scanning else "normal"
         if tab == "overview":
-            if isinstance(self.storage_rows["overview"].get(iid), storage.FolderNode):
-                menu.add_command(label="Open folder", command=self._storage_open)
-            else:
+            if not isinstance(self.storage_rows["overview"].get(iid), storage.FolderNode):
                 return
+            menu.add_command(label="Open folder", command=self._storage_open)
+            menu.add_command(label="Never offer files from this folder…", command=self._storage_exclude_selected,
+                             state=off)
+        elif tab in ("cleanup", "cloud"):
+            self._panel_menu(menu, tab, iid, off)
         else:
             menu.add_command(label="Show in Explorer", command=lambda: self._storage_reveal(tab))
             menu.add_separator()
@@ -753,8 +1046,14 @@ class StoragePage:
                 menu.add_command(label="Recycle this group's extras", state=off,
                                  command=lambda: self._recycle_duplicates(selected=True))
             else:
+                menu.add_command(label="Move to Google Drive…", state=off, command=lambda: self.offload_selected(tab))
                 menu.add_command(label="Move to the Recycle Bin", state=off,
                                  command=lambda: self._recycle_selected(tab))
+            info = self._selected_copy() if tab == "duplicates" else next(iter(self._selected_infos(tab)), None)
+            if info is not None:
+                menu.add_separator()
+                menu.add_command(label="Never offer files from this folder…", state=off,
+                                 command=lambda: self.exclude_folder(info.folder))
         menu.tk_popup(event.x_root, event.y_root)
 
     def _recycle_selected(self, tab: str) -> None:
@@ -774,22 +1073,35 @@ class StoragePage:
         report = self.storage_report
         if report is None:
             return
+        view = self.storage_dup_view
+        groups_all = self._dup_groups(view)
         if selected:
             tree = self.storage_trees["duplicates"]
-            indexes = sorted({self.storage_rows["duplicates"][iid][0] for iid in tree.selection()
+            indexes = sorted({self.storage_rows["duplicates"][iid][1] for iid in tree.selection()
                               if iid in self.storage_rows["duplicates"]})
             if not indexes:
                 messagebox.showinfo("Duplicates", "Select a group (or one of its copies) first.")
                 return
-            groups = [report.duplicates[index] for index in indexes]
+            groups = [groups_all[index] for index in indexes if index < len(groups_all)]
         else:
-            groups = list(report.duplicates)
-        items = [storage.RecycleItem(copy, "Duplicate", f"Duplicate of {group.keeper.path}", keeper=group.keeper)
-                 for group in groups for copy in group.extras]
+            groups = list(groups_all)
+        if view == "folders":
+            items = [storage.RecycleItem(copy, "Duplicate folder", f"Copy of {group.keeper.path}", keeper=group.keeper)
+                     for group in groups for copy in group.extras]
+            title = "Recycle copied folders"
+        elif view == "similar":
+            items = [storage.RecycleItem(copy, "Similar photo", f"Looks like {group.keeper.path}",
+                                         keeper=group.keeper, match="similar")
+                     for group in groups for copy in group.extras]
+            title = "Recycle similar photos"
+        else:
+            items = [storage.RecycleItem(copy, "Duplicate", f"Duplicate of {group.keeper.path}", keeper=group.keeper)
+                     for group in groups for copy in group.extras]
+            title = "Recycle duplicate copies"
         if not items:
             messagebox.showinfo("Duplicates", "There are no extra copies that can be cleared here.")
             return
-        self.recycle_storage(items, title="Recycle duplicate copies")
+        self.recycle_storage(items, title=title)
 
     def _window_handle(self) -> int:
         try:
@@ -807,20 +1119,31 @@ class StoragePage:
             messagebox.showinfo(title, "None of these can be cleared from here:\n\n" + "\n".join(lines))
             return
         total = sum(item.info.size for item in ready)
-        lines = [f"•  {item.info.name}  ({format_size(item.info.size)})" for item in ready[:10]]
+        folders = sum(1 for item in ready if item.is_folder)
+
+        def line(item: storage.RecycleItem) -> str:
+            extra = f", {item.info.files:,} files" if item.is_folder else ""  # type: ignore[union-attr]
+            return f"•  {item.info.name}  ({format_size(item.info.size)}{extra})"
+
+        lines = [line(item) for item in ready[:10]]
         if len(ready) > 10:
             lines.append(f"…and {len(ready) - 10} more")
         notes: list[str] = []
-        if any(item.keeper is not None for item in ready):
-            notes.append("One copy of every file stays where it is.")
+        if any(item.match == "similar" for item in ready):
+            notes.append("These photos look like the ones being kept but aren't byte-for-byte the same — "
+                         "check the preview if you're unsure. The biggest one of each set stays.")
+        elif any(item.keeper is not None for item in ready):
+            notes.append("One copy of every file stays where it is." if not folders else
+                         "One copy of every folder stays where it is; each file is checked again first.")
         synced = sum(1 for item in ready if item.info.flags & storage.F_SYNCED)
         if synced:
             notes.append(f"{synced} of them sync to OneDrive, so they'll go from your other devices too "
                          "(OneDrive keeps its own recycle bin).")
         if refused:
-            notes.append(f"{len(refused)} other file(s) stay put because they're locked or not safe to clear.")
+            notes.append(f"{len(refused)} other item(s) stay put because they're locked or not safe to clear.")
         notes.extend(self._bin_warnings(ready))
-        text = (f"Move {len(ready)} file{'s' if len(ready) != 1 else ''} ({format_size(total)}) to the Recycle Bin?"
+        noun = "folder" if folders == len(ready) else "item" if folders else "file"
+        text = (f"Move {len(ready)} {noun}{'s' if len(ready) != 1 else ''} ({format_size(total)}) to the Recycle Bin?"
                 "\n\n" + "\n".join(lines) + ("\n\n" + " ".join(notes) if notes else "") +
                 "\n\nYou can restore them from the Recycle Bin. The space comes back once you empty it.")
         if not messagebox.askyesno(title, text, icon="warning", default="no"):
@@ -830,18 +1153,20 @@ class StoragePage:
         cancel = self.cancel_event = threading.Event()  # type: ignore[attr-defined]
         work_queue = self.queue  # type: ignore[attr-defined]
 
-        def progress(done: int, count: int, path: str) -> None:
-            work_queue.put(("progress", (done, count, f"Recycling {os.path.basename(path)}")))
+        def progress(done: int, count: int, label: str) -> None:
+            work_queue.put(("progress", (done, count, label)))
 
         def work() -> storage.RecycleResult:
             with winshell.com_apartment():
-                verified, stale = storage.verify_recycle(ready, should_cancel=cancel.is_set)
+                verified, stale = storage.verify_recycle(ready, should_cancel=cancel.is_set, on_progress=progress)
                 if not verified:
                     return storage.RecycleResult("", refused=stale)
                 with self.fs_lock:
-                    result = storage.recycle_items(verified, organizer=Organizer(settings),
-                                                   recycler=lambda path: recycler(path, hwnd),
-                                                   should_cancel=cancel.is_set, on_progress=progress)
+                    result = storage.recycle_items(
+                        verified, organizer=Organizer(settings), recycler=lambda path: recycler(path, hwnd),
+                        should_cancel=cancel.is_set,
+                        on_progress=lambda done, count, path: progress(done, count,
+                                                                       f"Recycling {os.path.basename(path)}"))
             result.refused[:0] = stale
             return result
 
@@ -876,13 +1201,14 @@ class StoragePage:
             self.storage_report = report.without([item.info.path for item in result.recycled], guard)
         self._render_storage()
         if result.recycled:
-            status = (f"Moved {len(result.recycled)} file(s) · {format_size(result.bytes)} to the Recycle Bin"
+            status = (f"Moved {len(result.recycled)} item(s) · {format_size(result.bytes)} to the Recycle Bin"
                       + (" · stopped part-way" if result.cancelled else ""))
             self.status_var.set(status)  # type: ignore[attr-defined]
             self.toast.show(f"✓  Moved {format_size(result.bytes)} to the Recycle Bin — "  # type: ignore[attr-defined]
                             "empty it to get the space back.", [("Open Recycle Bin", self.open_recycle_bin)],
                             duration_ms=12000)
             self._files_changed()  # type: ignore[attr-defined]
+            self._junk_stale()
         else:
             self.status_var.set("Nothing was moved to the Recycle Bin")  # type: ignore[attr-defined]
         if result.log_error:
@@ -910,12 +1236,27 @@ class StoragePage:
         """Window closing: stop the scan thread and timers."""
         if self.storage_scan is not None:
             self.storage_scan.cancel()
-        for job in (self.storage_poll_job, self.storage_meter_job):
+        for job in (self.storage_poll_job, self.storage_meter_job, self.storage_wrap_job):
             if job:
                 try:
                     self.root.after_cancel(job)
                 except tk.TclError:
                     pass
-        self.storage_poll_job = self.storage_meter_job = None
+        self.storage_poll_job = self.storage_meter_job = self.storage_wrap_job = None
         if hasattr(self, "storage_progress"):
             self.storage_progress.stop()
+        self._stop_cleanup()
+
+
+def _rescan_flags(report: storage.StorageReport, guard: storage.Guard) -> storage.StorageReport:
+    """The same report with every file's lock flags worked out again (after an exclusion changed)."""
+    from dataclasses import replace
+
+    def mark(info):
+        return replace(info, flags=info.flags | guard.file_flags(info.path))
+
+    return replace(
+        report, biggest=[mark(info) for info in report.biggest], inbox_files=[mark(info) for info in report.inbox_files],
+        duplicates=[replace(group, copies=tuple(mark(copy) for copy in group.copies)) for group in report.duplicates],
+        similar=[replace(group, copies=tuple(mark(copy) for copy in group.copies)) for group in report.similar],
+        folders=[replace(group, copies=tuple(mark(copy) for copy in group.copies)) for group in report.folders])

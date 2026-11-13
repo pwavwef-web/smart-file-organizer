@@ -1,6 +1,6 @@
 #define AppName "Smart File Organizer"
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.2.0"
 #endif
 
 [Setup]
@@ -8,8 +8,17 @@ AppId={{D7874C78-866F-4E65-A04D-21351FF07770}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=Smart File Organizer
+AppPublisher=Francis Pwavwe
+AppPublisherURL=https://github.com/pwavwef-web/smart-file-organizer
+AppSupportURL=https://github.com/pwavwef-web/smart-file-organizer/issues
+AppUpdatesURL=https://github.com/pwavwef-web/smart-file-organizer/releases
+AppCopyright=MIT License
 VersionInfoVersion={#AppVersion}
+VersionInfoProductName={#AppName}
+VersionInfoDescription={#AppName} Setup
+MinVersion=10.0
+; Setup writes a log to %TEMP% (Setup Log *.txt) so failed installs can be diagnosed.
+SetupLogging=yes
 DefaultDirName={localappdata}\Programs\Smart File Organizer
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

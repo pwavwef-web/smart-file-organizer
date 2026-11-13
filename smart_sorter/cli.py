@@ -184,9 +184,81 @@ def build_parser() -> argparse.ArgumentParser:
     find = subparsers.add_parser("find", help="Find where a file you sorted is now, by any name it has had")
     find.add_argument("query", nargs="+", help="Words from the file name, folder or category")
     find.add_argument("--limit", type=int, default=20, help="Number of matches to show")
+    store = subparsers.add_parser("storage", help="Free space, junk and suggestions (read-only; clearing happens in "
+                                                  "the app's Storage page)")
+    store.add_argument("--scan", action="store_true",
+                       help="Also scan whole drives for duplicates, copied folders, similar photos and big files")
+    store.add_argument("--drive", action="append", help="With --scan: only these drives, e.g. C: (default: all fixed)")
+    store.add_argument("--json", action="store_true", help="Print the report as JSON")
     subparsers.add_parser("check", help="Check configuration, folders, roots, and Gemini availability")
     subparsers.add_parser("ui", help="Open the desktop interface")
     return parser
+
+
+def _run_storage(settings: Settings, config_path: Path, args: argparse.Namespace) -> int:
+    """A read-only look at free space, junk and what would help."""
+    from . import deepclean, space_watch, storage, winshell
+    from .formatting import format_size
+    from .storecache import StorageCache, cache_path
+
+    drives = [drive for drive in storage.list_drives() if not drive.locked]
+    junk = deepclean.analyze(deepclean.junk_kinds(settings), precious=deepclean.precious_folders(settings))
+    report = None
+    if args.scan:
+        wanted = {item.upper().rstrip("\\") for item in args.drive or []}
+        chosen = [drive for drive in drives if not wanted or drive.key.upper() in wanted] or drives
+        guard = storage.default_guard(settings, config_path=config_path)
+        progress = {"last": 0.0}
+
+        def show(update: storage.ScanProgress) -> None:
+            if not args.json and time.monotonic() - progress["last"] > 2:
+                progress["last"] = time.monotonic()
+                print(f"  {update.fraction:5.0%}  {update.phase:7}  {update.current[-70:]}", file=sys.stderr)
+
+        with StorageCache(cache_path(settings)) as cache:
+            report = storage.scan(chosen, guard=guard, settings=settings, on_progress=show, cache=cache)
+    state = space_watch.load_state(space_watch.state_path(Path(config_path).resolve()))
+    candidates = space_watch.cloud_candidates(report.biggest, min_bytes=settings.storage.cloud_min_mb * 1024 ** 2,
+                                              untouched_days=settings.storage.cloud_untouched_days) if report else []
+    tips = space_watch.suggestions(drives=drives, state=state, report=report, junk=junk,
+                                   low_percent=settings.storage.low_space_percent, cloud_candidates=candidates,
+                                   storage_sense=winshell.storage_sense_enabled(),
+                                   windows_old=space_watch.windows_old_size())
+    if args.json:
+        print(json.dumps({
+            "drives": [{"drive": drive.key, "free": drive.free, "total": drive.total,
+                        "level": space_watch.space_level(drive.free, drive.total,
+                                                         low_percent=settings.storage.low_space_percent)}
+                       for drive in drives],
+            "junk": [{"key": finding.kind.key, "title": finding.kind.title, "bytes": finding.bytes,
+                      "files": finding.files, "blocked": finding.blocked} for finding in junk.findings],
+            "duplicates": report.reclaimable if report else None,
+            "similar_photos": report.similar_reclaimable if report else None,
+            "suggestions": [{"title": tip.title, "detail": tip.detail, "bytes": tip.bytes} for tip in tips],
+        }, indent=2))
+        return 0
+    print("Drives:")
+    for drive in drives:
+        level = space_watch.space_level(drive.free, drive.total, low_percent=settings.storage.low_space_percent)
+        forecast = state.forecast(drive.key)
+        note = f"  ({forecast.describe()})" if forecast and forecast.describe() else ""
+        print(f"  {drive.title}: {format_size(drive.free)} free of {format_size(drive.total)}"
+              f"{'  [' + level.upper() + ']' if level != 'ok' else ''}{note}")
+    print("\nJunk (what Clean up on the Storage page would clear):")
+    for finding in junk.findings:
+        if finding.bytes or finding.files or finding.blocked:
+            extra = f"  - {finding.blocked}" if finding.blocked else ""
+            print(f"  {finding.kind.title:28} {format_size(finding.bytes):>10}  {finding.files:>7,} item(s){extra}")
+    if report is not None:
+        print(f"\nScanned {format_size(report.scanned_bytes)} in {report.elapsed:.0f} s: "
+              f"{format_size(report.reclaimable)} in duplicate copies, "
+              f"{format_size(report.similar_reclaimable)} in similar photos.")
+    print("\nSuggestions:")
+    for tip in tips:
+        size = f"  {format_size(tip.bytes)}" if tip.bytes else ""
+        print(f"  * {tip.title}{size}\n    {tip.detail}")
+    print("\nNothing was changed. Clear files from the app's Storage page.")
+    return 0
 
 
 def _run_check(settings: Settings, config_path: Path) -> int:
@@ -231,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         return _run_check(settings, args.config)
+
+    if args.command == "storage":
+        return _run_storage(settings, args.config, args)
 
     if args.command == "folders":
         groups = organizer.look_alike_folders()
@@ -352,6 +427,8 @@ def main(argv: list[str] | None = None) -> int:
             limit=args.limit,
         )
         moves = _filter_moves(organizer.plan(files), args.category)
+        for path, reason in organizer.last_plan_errors:
+            print(f"WARNING: left {path} alone, it couldn't be read: {reason}", file=sys.stderr)
         if args.apply:
             batch_id, results = organizer.apply(moves)
             if args.json:

@@ -17,6 +17,7 @@ STATE_LABELS = {
     locate.STATE_PUT_BACK: "Put back",
     locate.STATE_RECYCLED: "Recycle Bin",
     locate.STATE_MISSING: "Not there now",
+    locate.STATE_CLOUD: "Google Drive",
 }
 LIMIT = 200
 
@@ -151,6 +152,8 @@ class FindDialog(Dialog):
             when = relative_time(trail.timestamp) if trail.timestamp else ""
             if trail.state == locate.STATE_RECYCLED:
                 where = f"Recycle Bin (was in {_short_folder(trail.path, self.home)})"
+            elif trail.state == locate.STATE_CLOUD:
+                where = f"Google Drive (was in {_short_folder(trail.path, self.home)})"
             else:
                 where = _short_folder(trail.path, self.home)
             tags = ["faded"] if state in (locate.STATE_MISSING, locate.STATE_RECYCLED) else []
@@ -198,10 +201,14 @@ class FindDialog(Dialog):
             lines.append("It isn't there any more — it was moved, renamed or deleted outside the app.")
         elif state == locate.STATE_RECYCLED:
             lines.append("Cleared on the Storage page; restore it from the Recycle Bin.")
+        elif state == locate.STATE_CLOUD:
+            lines.append("Moved to Google Drive to free space. Open shows it there; Storage › Google Drive "
+                         "brings it back.")
         self.detail_var.set("\n".join(lines))
         present = state in (locate.STATE_SORTED, locate.STATE_PUT_BACK)
         self.show_button.state(["!disabled"] if present or state == locate.STATE_RECYCLED else ["disabled"])
-        self.open_button.state(["!disabled"] if present else ["disabled"])
+        self.open_button.state(["!disabled"] if present or (state == locate.STATE_CLOUD and trail.link)
+                               else ["disabled"])
         self.back_button.state(["!disabled"] if trail.can_put_back and present else ["disabled"])
 
     def _step(self, delta: int) -> str:
@@ -237,6 +244,14 @@ class FindDialog(Dialog):
         current = self._current()
         if current is not None and current[1] in (locate.STATE_SORTED, locate.STATE_PUT_BACK):
             self.on_open(current[0].path)
+        elif current is not None and current[1] == locate.STATE_CLOUD and current[0].link:
+            link = current[0].link
+            if link.lower().startswith("https://"):
+                from . import winshell
+
+                winshell.open_url(link)
+            else:
+                self.on_reveal(Path(link))  # a Google Drive for desktop folder
 
     def put_back(self) -> None:
         current = self._current()

@@ -25,10 +25,15 @@ class UIState:
     sort_descending: bool = False
     animations: bool = True
     storage_drives: list[str] = field(default_factory=list)  # drive letters to scan; empty = all fixed drives
-    storage_tab: str = "overview"
+    storage_tab: str = "suggest"
     storage_months: str = "6"
+    storage_dup_view: str = "exact"   # Duplicates tab: "exact", "folders" or "similar"
+    cloud_target: str = ""            # "google", "desktop:<My Drive folder>" or "" (not set up)
     close_to_tray: bool = True   # closing the window keeps the app (and auto-tidy) in the notification area
     tray_hint_shown: bool = False
+    schedule_handled: str = ""        # scheduled times up to this moment have been dealt with
+    schedule_last_run: str = ""
+    schedule_last_note: str = ""      # what that last tidy did: "sorted 4 files"
 
     def remember_folder(self, folder: str) -> None:
         cleaned = folder.strip()
@@ -44,7 +49,7 @@ def state_path(config_path: Path) -> Path:
 
 def load_state(path: Path) -> UIState:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return UIState()
     if not isinstance(raw, dict):
@@ -61,7 +66,8 @@ def load_state(path: Path) -> UIState:
         elif isinstance(default, str) and isinstance(value, str):
             setattr(state, name, value)
         elif isinstance(default, list) and isinstance(value, list):
-            setattr(state, name, [str(item) for item in value][:MAX_RECENT])
+            items = [str(item) for item in value]
+            setattr(state, name, items[:MAX_RECENT] if name == "recent_folders" else items[:64])
     return state
 
 

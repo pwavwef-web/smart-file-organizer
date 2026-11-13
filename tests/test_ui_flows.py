@@ -364,8 +364,14 @@ class _FakeScan:
 
 
 class StoragePageTests(UIFlowTests.__bases__[0]):  # a plain TestCase sharing the UIFlowTests fixture
-    setUp = UIFlowTests.setUp
     tearDown = UIFlowTests.tearDown
+
+    def setUp(self) -> None:
+        UIFlowTests.setUp(self)
+        # Never measure (or clear) the real machine's temporary files and caches.
+        self.app.junk_kinds_factory = lambda settings: []
+        self.app.system_facts = lambda: (True, 0)
+        self.app.running_apps = lambda: set()
     wait = UIFlowTests.wait
     preview = UIFlowTests.preview
 
@@ -405,9 +411,13 @@ class StoragePageTests(UIFlowTests.__bases__[0]):  # a plain TestCase sharing th
         with patch("smart_sorter.storage.scan", side_effect=AssertionError("no scan until asked")):
             self.app._show_page("storage")
             self.root.update()
+            self.assertEqual(self.app.storage_tab_var.get(), "suggest")  # suggestions first, no scan needed
+            self.assertFalse(self.app.storage_intro.winfo_manager())
+            self.app.show_storage_tab("overview")
+            self.root.update()
         self.assertEqual(calls, [1])
         self.assertIsNone(self.app.storage_report)
-        self.assertTrue(self.app.storage_intro.winfo_manager())
+        self.assertTrue(self.app.storage_intro.winfo_manager())  # the tabs that need a scan say so
         self.assertEqual(str(self.app.storage_buttons[0].cget("state")), "disabled")
 
     def test_scan_fills_tiles_and_recycle_all_keeps_one_copy(self) -> None:

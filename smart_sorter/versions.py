@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -112,7 +112,12 @@ def modified(path: Path) -> float:
 
 def stamped_name(path: Path, when: float | None = None) -> str:
     """``Report (2026-09-30 13.08).docx``: the name an older version is kept under."""
-    moment = datetime.fromtimestamp(modified(path) if when is None else when)
+    stamp = modified(path) if when is None else when
+    try:
+        moment = datetime.fromtimestamp(stamp)
+    except (OSError, OverflowError, ValueError):
+        # Windows can't convert dates before 1970 (or absurd ones) to local time.
+        moment = datetime(1970, 1, 1) + timedelta(seconds=max(-62_000_000_000, min(stamp, 250_000_000_000)))
     base, _ = split_copy_number(path.stem)
     return f"{base} ({moment.strftime(STAMP_FORMAT)}){path.suffix}"
 

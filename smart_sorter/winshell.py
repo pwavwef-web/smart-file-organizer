@@ -219,27 +219,38 @@ def _is_cloud_file(info: os.stat_result) -> bool:
     return (tag & 0xFFFF0FFF) == 0x9000001A
 
 
-def recycle_path_problem(path: str) -> str | None:
-    """Why ``path`` can't safely go to the Recycle Bin, or None if it can."""
+def recycle_path_problem(path: str, *, folder: bool = False) -> str | None:
+    """Why ``path`` can't safely go to the Recycle Bin, or None if it can.
+
+    ``folder`` allows a whole (real, not linked) folder instead of a file.
+    """
     if not os.path.isabs(path) or os.path.splitdrive(path)[0] == "":
         return "the path is not a full path"
     if path.startswith("\\\\?\\") or path.startswith("\\\\.\\"):
         return "the path uses a device prefix"
     if len(path) >= MAX_RECYCLE_PATH:
         return "the path is too long for the Recycle Bin"
+    drive, rest = os.path.splitdrive(os.path.normpath(path))
+    if rest in ("", "\\", "/"):
+        return "it is a whole drive"
     try:
         info = os.lstat(path)
     except OSError:
-        return "the file is gone"
+        return "the file is gone" if not folder else "the folder is gone"
     if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT and not _is_cloud_file(info):
         return "it is a link, not a file"
+    if folder:
+        if not os.path.isdir(path):
+            return "it is not a folder"
+        return None
     if not os.path.isfile(path):
         return "it is not a file"
     return None
 
 
-def recycle(path: Path | str, *, hwnd: int = 0) -> None:
-    """Send one file to the Recycle Bin, or raise RecycleError and leave it be.
+def recycle(path: Path | str, *, hwnd: int = 0, allow_folder: bool = False) -> None:
+    """Send one file (or, with ``allow_folder``, one folder) to the Recycle Bin,
+    or raise RecycleError and leave it be.
 
     ``hwnd`` should be the app's top-level window, so any question Windows
     still asks (e.g. "permanently delete?") stays on top of the app.
@@ -249,7 +260,8 @@ def recycle(path: Path | str, *, hwnd: int = 0) -> None:
     import ctypes
 
     full = str(path)
-    problem = recycle_path_problem(full)
+    folder = allow_folder and os.path.isdir(full)
+    problem = recycle_path_problem(full, folder=folder)
     if problem:
         raise RecycleError(f"Not recycled: {problem}")
     shell = _shell()
@@ -362,3 +374,94 @@ class com_apartment:
 
 def open_recycle_bin() -> None:
     subprocess.Popen(["explorer.exe", "shell:RecycleBinFolder"])
+
+
+SHERB_NOCONFIRMATION = 0x1
+SHERB_NOPROGRESSUI = 0x2
+SHERB_NOSOUND = 0x4
+_E_UNEXPECTED = 0x8000FFFF  # what SHEmptyRecycleBinW returns for a bin that is already empty
+
+
+def empty_recycle_bin(root: str | None = None, *, hwnd: int = 0) -> None:
+    """Permanently delete what the Recycle Bin holds (for one drive, or all of them).
+
+    The caller asks the person first: this can't be undone.
+    """
+    if os.name != "nt":
+        raise RecycleError("The Recycle Bin is only available on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    empty = shell32.SHEmptyRecycleBinW
+    empty.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+    empty.restype = ctypes.c_long
+    result = empty(hwnd or None, root, SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND)
+    if result != 0 and (result & 0xFFFFFFFF) != _E_UNEXPECTED:
+        raise RecycleError(f"Windows couldn't empty the Recycle Bin (0x{result & 0xFFFFFFFF:08X})")
+
+
+def running_processes() -> set[str]:
+    """Lower-case program names (``chrome.exe``) of everything running now."""
+    if os.name != "nt":
+        return set()
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    snapshot_fn = kernel32.CreateToolhelp32Snapshot
+    snapshot_fn.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    snapshot_fn.restype = wintypes.HANDLE
+    first, following = kernel32.Process32FirstW, kernel32.Process32NextW
+    first.argtypes = following.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    first.restype = following.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snapshot = snapshot_fn(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return set()
+    names: set[str] = set()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = first(snapshot, ctypes.byref(entry))
+        while ok:
+            names.add(entry.szExeFile.casefold())
+            ok = following(snapshot, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return names
+
+
+STORAGE_SENSE_KEY = r"Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy"
+
+
+def storage_sense_enabled() -> bool | None:
+    """Whether Windows Storage Sense is on (None when Windows doesn't say)."""
+    if os.name != "nt":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STORAGE_SENSE_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "01")
+        return bool(int(value))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def open_storage_settings() -> None:
+    """Windows' own Storage settings (Storage Sense, update clean-up, Windows.old)."""
+    os.startfile("ms-settings:storagesense")  # type: ignore[attr-defined]
+
+
+def open_url(url: str) -> None:
+    if not url.lower().startswith(("https://", "http://")):
+        raise ValueError("Only web links can be opened")
+    os.startfile(url)  # type: ignore[attr-defined]

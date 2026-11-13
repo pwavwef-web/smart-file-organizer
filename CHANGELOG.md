@@ -1,5 +1,98 @@
 # Changelog
 
+## 2.2.0 — 9 Nov 2026
+
+**Scheduled tidy.** Your inbox folders can now be sorted at set times, so files stay where they are while you're using them.
+
+1. Turn it on under **Settings › Scheduled tidy**: pick the days and one or more times (`18:00`, or `9 am, 6:30 pm`). It's off until you turn it on, and it asks first because it also sorts files that are already there.
+2. It follows auto-tidy's rules: files still being written are left alone, so are files open in another program (tried again at the next tidy), and files you put back with undo stay put. Every batch shows up in Activity with **Undo**, and you get the usual notification.
+3. **Missed a time?** If the PC was off or asleep, or the app was closed, it tidies once when it's next able, however many times were missed. Turn *tidy when it's next on* off to skip missed times instead. After signing in it waits a minute, so sign-in stays quick.
+4. **With auto-tidy on**, a schedule has little left to do, so saving one offers to turn auto-tidy off and sort only at your times. You can keep both.
+5. A tidy that comes due during another task, or while auto-tidy is paused, waits until that's over. Changing the schedule starts it from now, so it never counts as a missed tidy.
+6. **Tidy now** beside the schedule sorts your inbox folders once. The section says when the next tidy is and what the last one did, and warns you if the app won't be running at those times.
+7. The tray menu has **Scheduled tidy…**, and *Tidy inboxes now* runs one straight away. The tray's tooltip, the sidebar (while auto-tidy is off) and the About health check show the next tidy.
+8. In the settings file it's `"schedule": {"enabled": true, "days": ["mon", "fri"], "times": ["18:00"], "catch_up": true}`.
+
+## 2.1.1 — 8 Nov 2026
+
+1. **Batch details** (double-click a batch in Activity) has a **Copy** button beside each path. It copies the file's full path, name included, and says *Copied* for a moment. For a file that has gone to the Recycle Bin or Google Drive, it copies where the file was on this PC.
+
+## 2.1.0 — 7 Nov 2026
+
+A much bigger Storage page: deep clean, smarter duplicates, space alerts and suggestions, and Google Drive. It's no longer marked beta.
+
+### Suggestions
+1. A new first tab, **Suggestions**, lists what would free the most space, biggest win first, each with one button: empty the Recycle Bin, clear junk, review duplicate copies, copied folders or similar photos, clear old downloads, move big files to Google Drive, open Windows' own clean-up for `Windows.old`, or turn on Storage Sense. It works before any drive scan.
+2. A drive that is low on space, or filling up fast, is shown at the top in amber, and the sidebar shows a badge on Storage.
+3. The Overview shows how fast free space is changing, from a daily sample kept for six months: "1.2 GB less free each day lately — full in about 40 days".
+
+### Deep clean
+4. A new **Clean up** tab measures, in a few seconds, temporary files, Windows' temporary folder, crash reports and error reports, the caches of Chrome, Edge, Firefox, Brave, Vivaldi and Opera, the caches of Discord, Slack, Teams and VS Code, developer package caches (pip, npm, Yarn, NuGet, Go), unfinished downloads, old installers in Downloads, empty folders in your library and Downloads, and the Recycle Bin. Tick what to clear and press *Clean*.
+5. Temporary files and caches are deleted, since apps make them again; unfinished downloads and old installers go to the Recycle Bin; the Recycle Bin is only emptied when you tick it, and it is never pre-ticked. Empty folders free no space, so they aren't pre-ticked either; when you clear them, the confirmation names them and Activity lists each one.
+6. Left alone, always: anything touched in the last 3 days, read-only and system files, a temporary folder any program still has a file open in (the whole folder, not just that file), anything reached through a link, and a browser's or app's cache while it is running ("Close Edge first"). Junk folders that hold, or sit inside, your own folders are refused.
+7. Each clean-up is one entry in Activity ("Cleaned up · 1.2 GB"). Ctrl+Z after one explains that caches can't be put back, instead of undoing an older sort.
+
+### Smarter duplicates
+8. **Copied folders**: whole folders that hold exactly the same files (a photo folder copied to the Desktop, an archive unpacked twice) are found and cleared as one. Only the top folder is offered, and its files aren't listed a second time. Before a folder goes, every file in it is compared with the copy that stays.
+9. **Similar photos**: pictures that look the same but aren't identical (resized, re-saved, WhatsApp copies, bursts) are grouped, and the biggest, sharpest one is kept. A preview shows the kept photo beside the one selected, with their sizes in pixels. Before one goes, both are looked at again.
+10. The Duplicates tab switches between *Exact copies*, *Copied folders* and *Similar photos*, each with its count.
+11. Scans remember what they worked out (file fingerprints and photo hashes, in `storage-cache.sqlite3` beside the history log), so the next scan only reads files that changed. The copied-folder check takes the biggest savings first and stops after 45 seconds; the next scan carries on.
+12. The smallest file compared for duplicates is now a setting (1 MB by default).
+
+### Alerts and the weekly check
+13. A Windows notification says when a drive is running low (under 10 % free by default, between 5 and 25 GB whatever the percentage), at most once a day, or every few hours when it is almost full. With the window open it's a toast with *Free up space*.
+14. Once a week the app measures junk in the background and says when there's more than 1 GB to clear. Nothing is cleared without you.
+15. Optional, off by default: **clear temporary files and crash reports by itself once a week** (only those two kinds, by the same rules).
+16. The tray menu has **Free up space…**, and its tooltip says when a drive is running low.
+
+### Google Drive
+17. Move big files you rarely use to **Google Drive** from the new *Google Drive* tab, or with *Move to Google Drive* on Big files and Old files. Each file is uploaded (resumably, so a dropped connection carries on), Google's checksum is checked against it, and only then does the copy on this PC go to the Recycle Bin. A file that changed while uploading, is open elsewhere or doesn't fit in your Drive stays.
+18. The tab suggests big files you haven't changed for six months, lists everything already moved, and has *Open in Drive* and **Bring back**, which downloads a file to where it was (beside it if that name is taken), checking it again.
+19. Two ways to connect: **Google Drive for desktop** in Stream mode (nothing to set up), or **directly** with your own free Google Cloud OAuth client (README › Google Drive setup). Only the `drive.file` permission is asked for, so the app sees just the files it puts there. The sign-in is encrypted for your Windows account, never stored in the settings file. *Disconnect* revokes it.
+20. Files go into a *Smart File Organizer* folder in My Drive, in the same folders they came from. Find (`Ctrl+K`) knows which files are in Google Drive and opens them there; Activity lists each move ("In Google Drive · 2.3 GB").
+
+### Also
+21. **Exclude folders**: right-click a folder on the Overview, or any file's row, to never offer files from that folder for clearing or moving. Manage the list under Settings › Storage.
+22. A new Settings › Storage section: alerts and their threshold, the weekly check and clean, similar photos, copied folders, the smallest duplicate size, excluded folders and Google Drive.
+23. `storage` on the command line reports free space, junk and suggestions read-only; `storage --scan` adds duplicates, copied folders, similar photos and big files.
+24. The About health check reports low-space warnings, alerts, the weekly check and Google Drive.
+25. Google Drive for desktop's virtual drive is never scanned as a drive (reading it would download every file).
+26. Fixed: the remembered list of drives to scan, like every other saved list but recent folders, was cut to 8 entries.
+
+## 2.0.1 — 5 Nov 2026
+
+Production hardening. Where files are sorted to doesn't change; what happens when something is in the way does.
+
+### Safer moves and undo
+1. A file **open in another program** (Word, Excel, Acrobat) is left where it is until it's closed, and nothing else moves because of it: a newer version that's open no longer shuffles the older one aside and back. Auto-tidy tries it again on the next round, then after longer and longer waits (up to 30 minutes) instead of every 15 seconds.
+2. **Undo carries on** when one file is open elsewhere: the rest go back, that one is named, and undoing the batch again later puts it back. It no longer leaves a stray copy in the inbox or stops half-way.
+3. **Undo never brings back the wrong file.** If a newer file has taken a sorted file's place since (the first was cleared on the Storage page or deleted), undoing the old batch leaves the newer one alone and says so. An undo that fails half-way can no longer swap a file with its older version.
+4. **Files you put back stay put.** Auto-tidy leaves a file you put back with undo alone, after the app restarts too, until the file changes.
+5. **Read-only files** moved to another drive no longer leave a copy behind on every try. They are moved once and stay read-only.
+6. **One odd file no longer stops auto-tidy.** A photo with a damaged header, or a file dated before 1970, used to make every round fail, so nothing in any inbox was sorted. Now that file stays where it is, the status line and the app log name it, and everything else is sorted. Previews say how many files were left out.
+7. File names that Windows allows but UTF-8 can't hold keep their undo record.
+8. **Merging look-alike folders** never follows a folder junction or link inside them, so files kept elsewhere on disk are never pulled into your library. Recursive scans skip links too. OneDrive folders are walked as before.
+9. The app and the command line can write the history at the same moment without losing a record.
+10. If the history can't be written right after an older version stepped aside, both files go back where they were instead of leaving the plain name empty.
+11. Find keeps track of a file that took the place of one that went missing.
+
+### When something goes wrong
+12. An **app log** records start-up, every auto-tidy batch, files that were busy and will be retried, and any unexpected error with its details: `%LOCALAPPDATA%\Smart File Organizer\logs\app.log`. It rolls over at 1 MB and keeps three older logs. *About › App log* opens the folder.
+13. Errors that used to vanish silently, because the windowed app has no console, are now written there: a button or timer that fails, a background thread that crashes, and hard crashes (`crash.log`, beside it).
+14. A button or timer that fails no longer stops the app's background loop. Auto-tidy results, the tray menu and *Tidy with Smart File Organizer* from Explorer keep working, and the status line says once where the details are.
+
+### Damaged files
+15. A settings file saved by Notepad or PowerShell with a byte-order mark at the start is read normally instead of being treated as damaged.
+16. A **settings file that can't be read** no longer stops the app from opening. The last good copy (`config.json.bak`) is put back, or the defaults if there isn't one, keeping your history file. The damaged file is kept as `config.broken-<time>.json`, and the app tells you what happened.
+17. A **half-written line** at the end of the history log, left by a crash or power cut, no longer swallows the next record. A damaged line is skipped instead of hiding the whole history.
+
+### Releases
+18. The build runs the full test suite first and refuses to build a release when a test fails.
+19. Before packaging, the build starts the finished app in a self-check mode that loads every module, the bundled assets and Tcl/Tk, so a packaging mistake fails the build instead of your first launch.
+20. Each installer comes with a `.sha256` checksum file.
+21. The installer names its publisher, links to the project's home, issues and releases pages, requires Windows 10 or later, and writes a setup log to `%TEMP%`.
+22. Tests run on GitHub Actions (Windows, Python 3.12 and 3.14) for every push to `main` and every pull request.
+
 ## 2.0.0 — 5 Nov 2026
 
 Five big upgrades.

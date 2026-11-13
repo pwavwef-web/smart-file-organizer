@@ -8,6 +8,7 @@ from typing import Any
 
 from .destinations import validate_template
 from .known_folders import known_folder_map
+from .schedule import TidySchedule
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,23 @@ class NotificationSettings:
 
 
 @dataclass(frozen=True)
+class StorageSettings:
+    """The Storage page and its background checks (``"storage"`` in the settings file)."""
+
+    alerts: bool = True              # a Windows notification when a drive runs low on space
+    low_space_percent: int = 10      # "low" below this share free (with sensible floors and caps)
+    weekly_check: bool = True        # look for junk once a week and say when there's a lot
+    auto_clean: bool = False         # clear temporary files and crash reports by itself once a week
+    min_duplicate_kb: int = 1024     # the smallest file the duplicate finder compares
+    similar_photos: bool = True      # also find photos that look the same (resized, re-saved, bursts)
+    duplicate_folders: bool = True   # also find whole folders that are copies of each other
+    exclude: tuple[Path, ...] = ()   # folders never offered for clearing or moving
+    cloud_folder: str = "Smart File Organizer"  # the Google Drive folder files are moved into
+    cloud_min_mb: int = 50           # files at least this big are suggested for Google Drive…
+    cloud_untouched_days: int = 180  # …when they haven't changed for this long
+
+
+@dataclass(frozen=True)
 class Settings:
     inbox_folders: tuple[Path, ...]
     library_root: Path
@@ -63,6 +81,8 @@ class Settings:
     # Same name, different content: "versions" keeps the newest under the plain
     # name and moves older ones into "Older versions"; "number" adds (1), (2)…
     on_name_clash: str = "versions"
+    storage: StorageSettings = StorageSettings()
+    schedule: TidySchedule = TidySchedule()
 
 
 _DUPLICATE_POLICIES = {"version", "skip", "separate"}
@@ -84,9 +104,47 @@ def _build_location_map(raw: dict[str, Any], base: Path, library_root: Path) -> 
     return root_map
 
 
+def _storage_settings(raw: Any, base: Path) -> StorageSettings:
+    if raw is None:
+        return StorageSettings()
+    if not isinstance(raw, dict):
+        raise ValueError("storage must be an object")
+
+    def whole(key: str, default: int, low: int, high: int) -> int:
+        value = raw.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError(f"storage.{key} must be a whole number")
+        try:
+            number = int(value)
+        except ValueError:
+            raise ValueError(f"storage.{key} must be a whole number") from None
+        return max(low, min(high, number))
+
+    folder = str(raw.get("cloud_folder", "Smart File Organizer")).strip().strip("/\\")
+    if not folder or any(character in folder for character in '<>:"|?*'):
+        raise ValueError("storage.cloud_folder must be a plain folder name")
+    exclude = raw.get("exclude", [])
+    if not isinstance(exclude, list):
+        raise ValueError("storage.exclude must be a list of folders")
+    return StorageSettings(
+        alerts=bool(raw.get("alerts", True)),
+        low_space_percent=whole("low_space_percent", 10, 1, 50),
+        weekly_check=bool(raw.get("weekly_check", True)),
+        auto_clean=bool(raw.get("auto_clean", False)),
+        min_duplicate_kb=whole("min_duplicate_kb", 1024, 1, 10 * 1024 * 1024),
+        similar_photos=bool(raw.get("similar_photos", True)),
+        duplicate_folders=bool(raw.get("duplicate_folders", True)),
+        exclude=tuple(_expanded_path(str(item), base) for item in exclude if str(item).strip()),
+        cloud_folder=folder,
+        cloud_min_mb=whole("cloud_min_mb", 50, 1, 1024 * 1024),
+        cloud_untouched_days=whole("cloud_untouched_days", 180, 0, 36500),
+    )
+
+
 def load_settings(path: Path) -> Settings:
     path = path.resolve()
-    with path.open("r", encoding="utf-8") as handle:
+    # utf-8-sig: Notepad and PowerShell 5 save UTF-8 with a byte-order mark.
+    with path.open("r", encoding="utf-8-sig") as handle:
         raw: dict[str, Any] = json.load(handle)
 
     base = path.parent
@@ -164,4 +222,6 @@ def load_settings(path: Path) -> Settings:
         rules=tuple(sorted(rules, key=lambda rule: rule.priority, reverse=True)),
         cleanup_empty_folders=bool(raw.get("cleanup_empty_folders", False)),
         on_name_clash=on_name_clash,
+        storage=_storage_settings(raw.get("storage"), base),
+        schedule=TidySchedule.from_raw(raw.get("schedule")),
     )

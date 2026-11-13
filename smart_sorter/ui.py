@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import csv
+import logging
 import os
 import queue
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, config_store, learn, locate, notifier, winshell
+from . import __version__, applog, config_store, learn, locate, notifier, winshell
 from .config import Settings, load_settings
 from .folder_match import FolderGroup
 from .formatting import (
@@ -30,6 +32,18 @@ from .formatting import (
 from .insights import summarize
 from .models import PlannedMove
 from .organizer import Organizer, ScanCancelled
+from .schedule import (
+    CLOCK_SLIP,
+    DAY_NAMES,
+    RUN,
+    SKIP,
+    TidySchedule,
+    decide,
+    describe_moment,
+    next_slot,
+    parse_moment,
+    parse_times,
+)
 from .tray import SEPARATOR, SESSION_END, MenuItem, TrayIcon
 from .ui_dialogs import BatchDialog, CategoryDialog, RuleDialog, ShortcutsDialog
 from .ui_find import FindDialog
@@ -51,7 +65,12 @@ from .ui_widgets import (
     draw_hbars,
 )
 from .versions import CopyStack, modified as versions_modified
-from .watcher import AutoTidy, TidyRound
+from .watcher import AutoTidy, TidyRound, tidy_once
+
+log = logging.getLogger(__name__)
+
+SCHEDULE_START_DELAY = 60  # seconds after starting before a scheduled tidy may run, so sign-in stays quick
+SCHEDULE_QUIT_WAIT = 20    # seconds quitting waits for a scheduled tidy that is part-way through moving files
 
 
 @dataclass(frozen=True)
@@ -65,6 +84,7 @@ class PreviewResult:
     meta: dict[Path, tuple[int | None, float | None]] = field(default_factory=dict)
     folders: tuple[Path, ...] = ()
     recursive: bool = False
+    unreadable: int = 0  # files plan() had to leave out (damaged, odd dates)
 
 
 @dataclass(frozen=True)
@@ -86,6 +106,7 @@ PAGES: tuple[tuple[str, str, str], ...] = (  # key, title, icon name (see ui_the
     ("settings", "Settings", "settings"),
     ("about", "About", "about"),
 )
+STORAGE_KINDS = ("move", "recycle", "clean", "offload")  # the history events the Activity page lists
 ALL_CATEGORIES = "All categories"
 VIEW_ALL = "All rows"
 VIEW_PENDING = "Still to organize"
@@ -178,8 +199,12 @@ def shorten_path(value: str, limit: int = 84) -> str:
 
 class SmartSorterApp(StoragePage):
     def __init__(self, root: tk.Tk, config_path: Path, *, handoff_dir: Path | None = None,
-                 start_folder: str | None = None, background: bool = False, tray: bool = False) -> None:
+                 start_folder: str | None = None, background: bool = False, tray: bool = False,
+                 notice: str | None = None, watch_storage: bool = False) -> None:
         self.root = root
+        self.watch_storage = watch_storage  # free-space alerts and the weekly junk check (the real app only)
+        self.last_error_notice = 0.0
+        self.root.report_callback_exception = self._report_callback_exception
         self.root.title("Smart File Organizer")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         # Windows sign-out, or an installer closing the app to upgrade it.
@@ -249,6 +274,9 @@ class SmartSorterApp(StoragePage):
         self.copy_stacks: list[CopyStack] = []
         self.copy_rows: dict[str, int] = {}
         self.paused_until = 0.0  # auto-tidy paused from the tray until this time
+        self.schedule_worker: threading.Thread | None = None
+        self.schedule_ready_at = time.monotonic() + SCHEDULE_START_DELAY
+        self.schedule_line = ""
         self.topmost_job: str | None = None
         self._init_storage()
 
@@ -273,6 +301,7 @@ class SmartSorterApp(StoragePage):
         self.view_filter_var = tk.StringVar(value=VIEW_ALL)
         self.history_search_var = tk.StringVar()
         self.auto_pill_var = tk.StringVar(value="○  Auto-tidy is off")
+        self.schedule_status_var = tk.StringVar(value="")
         self.theme_var = tk.StringVar(value=self.ui_state.theme)
         self.auto_tidy_var = tk.BooleanVar(value=False)
         self.startup_var = tk.BooleanVar(value=winshell.startup_enabled())
@@ -306,6 +335,8 @@ class SmartSorterApp(StoragePage):
             self._start_tray()
         if start_folder:
             self.root.after(250, lambda: self.open_folder_request(start_folder))
+        if notice:
+            self.root.after(700, lambda: self._show_notice(notice, background=background))
         if background:
             # Signed in to Windows: wait quietly in the notification area (or the taskbar).
             self.root.after(50, self.root.withdraw if self.tray is not None else self.root.iconify)
@@ -314,6 +345,27 @@ class SmartSorterApp(StoragePage):
             self.fade_job = self.root.after(40, lambda: self.motion.tween(
                 "window", 420, lambda t: self.root.attributes("-alpha", t), ease=ease_out_cubic))
         self._style_chrome()
+
+    # ------------------------------------------------------------------ errors
+    def _report_callback_exception(self, kind: type[BaseException], value: BaseException, tb: Any) -> None:
+        """A button, key or timer hit an unexpected error: record it, say so, keep going."""
+        log.error("Unexpected error in the window", exc_info=(kind, value, tb))
+        now = time.monotonic()
+        if now - self.last_error_notice < 30:
+            return  # one line per burst, not one per timer tick
+        self.last_error_notice = now
+        try:
+            self.status_var.set("Something went wrong — the details are in the app log (About › App log)")
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _show_notice(self, text: str, *, background: bool) -> None:
+        """Something the user should know about start-up (settings put back from a backup)."""
+        if background:
+            threading.Thread(target=notifier.notify, name="notify", daemon=True,
+                             args=("Smart File Organizer", text.split("\n\n")[0])).start()
+        else:
+            messagebox.showwarning("Smart File Organizer", text, parent=self.root)
 
     # ------------------------------------------------------------------ window
     def px(self, value: float) -> int:
@@ -454,7 +506,7 @@ class SmartSorterApp(StoragePage):
             on_auto=lambda: self._set_auto_tidy(not (self.auto_tidy and self.auto_tidy.running)),
             on_theme=self.set_theme, on_close=self.quit_app, on_find=self.open_find)
         self.sidebar.grid(row=0, column=0, sticky="nsew")
-        self.sidebar.set_tag("storage", "BETA")
+        self.sidebar.set_tag("storage", "NEW")
 
     def _build_footer(self) -> None:
         px = self.px
@@ -998,6 +1050,7 @@ class SmartSorterApp(StoragePage):
         wrap.rowconfigure(0, weight=1)
         scroller = ScrollableFrame(wrap, self.paint)
         scroller.grid(row=0, column=0, sticky="nsew")
+        self.settings_scroller = scroller
         body = scroller.body
         body.configure(padding=(self.px(14), self.px(8)))
         body.columnconfigure(1, weight=1)
@@ -1010,7 +1063,14 @@ class SmartSorterApp(StoragePage):
             "g_images": tk.BooleanVar(), "g_pdf": tk.BooleanVar(), "g_text": tk.BooleanVar(),
             "g_subfolder": tk.BooleanVar(), "g_reuse": tk.BooleanVar(), "versions": tk.BooleanVar(),
             "g_titles": tk.BooleanVar(),
+            "st_alerts": tk.BooleanVar(), "st_low": tk.StringVar(), "st_weekly": tk.BooleanVar(),
+            "st_auto": tk.BooleanVar(), "st_photos": tk.BooleanVar(), "st_folders": tk.BooleanVar(),
+            "st_mindup": tk.StringVar(), "st_cloud_folder": tk.StringVar(), "st_cloud_mb": tk.StringVar(),
+            "st_cloud_days": tk.StringVar(),
+            "sch_on": tk.BooleanVar(), "sch_times": tk.StringVar(), "sch_catch": tk.BooleanVar(),
+            **{f"sch_day{index}": tk.BooleanVar() for index in range(len(DAY_NAMES))},
         }
+        self.exclude_items: list[str] = []
         row = 0
 
         def section(title: str, subtitle: str = "") -> None:
@@ -1043,7 +1103,7 @@ class SmartSorterApp(StoragePage):
                 self._tip(box, hint)
             row += 1
 
-        section("Inbox folders", "Where new files land. Previews and auto-tidy look here.")
+        section("Inbox folders", "Where new files land. Previews, auto-tidy and the schedule look here.")
         inbox_frame = ttk.Frame(body, style="Card.TFrame")
         inbox_frame.grid(row=row, column=0, columnspan=3, sticky="ew")
         inbox_frame.columnconfigure(0, weight=1)
@@ -1055,6 +1115,32 @@ class SmartSorterApp(StoragePage):
         self.inbox_list.grid(row=0, column=0, rowspan=2, sticky="ew")
         ttk.Button(inbox_frame, text="Add folder…", command=self._add_inbox).grid(row=0, column=1, sticky="ew", padx=(8, 0))
         ttk.Button(inbox_frame, text="Remove", command=self._remove_inbox).grid(row=1, column=1, sticky="new", padx=(8, 0), pady=(6, 0))
+        row += 1
+
+        section("Scheduled tidy", "Sort your inbox folders at set times, so files stay put while you're using them.")
+        check("Tidy my inbox folders on a schedule", "sch_on",
+              "Files already in them are sorted too. Every batch shows up in Activity and can be undone.")
+        days_row = ttk.Frame(body, style="Card.TFrame")
+        for index, name in enumerate(DAY_NAMES):
+            ttk.Checkbutton(days_row, text=name.title(), variable=self.s_vars[f"sch_day{index}"]).pack(
+                side="left", padx=(0, self.px(10)))
+        labelled("Days", days_row)
+        times_row = ttk.Frame(body, style="Card.TFrame")
+        ttk.Entry(times_row, textvariable=self.s_vars["sch_times"], width=24).pack(side="left")
+        ttk.Label(times_row, text="For example 18:00, or 9 am, 6:30 pm", style="CardSmall.TLabel").pack(
+            side="left", padx=(self.px(10), 0))
+        labelled("Times", times_row)
+        check("If the PC is off or asleep at that time, tidy when it's next on", "sch_catch",
+              "Just once, however many times were missed")
+        status_row = ttk.Frame(body, style="Card.TFrame")
+        status_row.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(self.px(6), 0))
+        status_row.columnconfigure(0, weight=1)
+        ttk.Label(status_row, textvariable=self.schedule_status_var, style="CardSmall.TLabel", justify="left").grid(
+            row=0, column=0, sticky="w")
+        tidy_now = ttk.Button(status_row, text="Tidy now", style="Small.TButton", command=self._tidy_now)
+        tidy_now.grid(row=0, column=1, sticky="e", padx=(self.px(8), 0))
+        self._tip(tidy_now, "Sort your inbox folders once, right now")
+        self.input_widgets.append(tidy_now)
         row += 1
 
         section("Sorting")
@@ -1115,6 +1201,49 @@ class SmartSorterApp(StoragePage):
         check("Describe files with meaningless names (Screenshot 2026-11-04 191104 - API usage quotas.png)",
               "g_titles", "Screenshots, IMG_1234, download.jpg and similar get a short description of what they "
                           "show, so you can find them by what's in them. Undo restores the original name.")
+
+        section("Storage", "The Storage page and its checks in the background.")
+        check("Tell me when a drive is running low on space", "st_alerts",
+              "A Windows notification, at most once a day (every few hours when it's nearly full)")
+        labelled("Low means less than (% free)", ttk.Entry(body, textvariable=self.s_vars["st_low"], width=8),
+                 "Between 5 GB and 25 GB whatever the percentage, so big disks don't warn too early")
+        check("Look for junk once a week and tell me when there's a lot", "st_weekly",
+              "Temporary files, caches and the Recycle Bin. Nothing is cleared without you.")
+        check("Clear temporary files and crash reports by myself once a week", "st_auto",
+              "Only files at least 3 days old that no app is using. Each clean-up is in the Activity history.")
+        check("Find photos that look the same (resized, re-saved, bursts)", "st_photos")
+        check("Find whole folders that are copies of other folders", "st_folders")
+        labelled("Smallest file to compare for duplicates (KB)",
+                 ttk.Entry(body, textvariable=self.s_vars["st_mindup"], width=8))
+        ttk.Label(body, text="Never offer files from these folders for clearing or moving",
+                  style="Card.TLabel").grid(row=row, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        row += 1
+        exclude_frame = ttk.Frame(body, style="Card.TFrame")
+        exclude_frame.grid(row=row, column=0, columnspan=3, sticky="ew")
+        exclude_frame.columnconfigure(0, weight=1)
+        self.exclude_list = self.paint(tk.Listbox(exclude_frame, height=3, activestyle="none", borderwidth=0,
+                                                  highlightthickness=1, font=(FONT, 10)),
+                                       background="field", foreground="ink", selectbackground="selected",
+                                       selectforeground="selected_ink", highlightbackground="border",
+                                       highlightcolor="accent")
+        self.exclude_list.grid(row=0, column=0, rowspan=2, sticky="ew")
+        ttk.Button(exclude_frame, text="Add folder…", command=self._add_exclude).grid(row=0, column=1, sticky="ew",
+                                                                                     padx=(8, 0))
+        ttk.Button(exclude_frame, text="Remove", command=self._remove_exclude).grid(row=1, column=1, sticky="new",
+                                                                                    padx=(8, 0), pady=(6, 0))
+        row += 1
+        cloud_row = ttk.Frame(body, style="Card.TFrame")
+        self.cloud_settings_label = ttk.Label(cloud_row, text="", style="CardSmall.TLabel")
+        self.cloud_settings_label.pack(side="left")
+        ttk.Button(cloud_row, text="Google Drive…", style="Small.TButton",
+                   command=lambda: self.show_storage_tab("cloud")).pack(side="left", padx=(10, 0))
+        labelled("Google Drive", cloud_row)
+        labelled("Folder in Google Drive", ttk.Entry(body, textvariable=self.s_vars["st_cloud_folder"]),
+                 "Files you move go into this folder in My Drive, in the same folders they were in here")
+        labelled("Suggest moving files bigger than (MB)",
+                 ttk.Entry(body, textvariable=self.s_vars["st_cloud_mb"], width=8))
+        labelled("…that haven't changed for (days)",
+                 ttk.Entry(body, textvariable=self.s_vars["st_cloud_days"], width=8))
 
         section("App", "These apply immediately.")
         theme_row = ttk.Frame(body, style="Card.TFrame")
@@ -1183,7 +1312,7 @@ class SmartSorterApp(StoragePage):
         paths.columnconfigure(1, weight=1)
         ttk.Label(paths, text="Where things are kept", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
         self.about_paths: dict[str, ttk.Label] = {}
-        for index, key in enumerate(("Settings file", "History log", "App data folder", "Error log"), start=1):
+        for index, key in enumerate(("Settings file", "History log", "App data folder", "App log"), start=1):
             ttk.Label(paths, text=key, style="CardMuted.TLabel").grid(row=index, column=0, sticky="w", padx=(0, 16), pady=3)
             value = ttk.Label(paths, text="", style="Card.TLabel", font=(self.mono, 8))
             value.grid(row=index, column=1, sticky="w", pady=3)
@@ -1202,7 +1331,8 @@ class SmartSorterApp(StoragePage):
         ttk.Button(top, text="Run again", command=self._refresh_about).grid(row=0, column=3, padx=(8, 0))
         self.health_frame = ttk.Frame(health, style="Card.TFrame")
         self.health_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
-        ttk.Label(page, text="MIT licensed · Files never leave your PC unless you switch Gemini on.",
+        ttk.Label(page, text="MIT licensed · Files never leave your PC unless you switch Gemini on or move them "
+                             "to Google Drive.",
                   style="Hint.TLabel").grid(row=3, column=0, sticky="w", pady=(self.px(4), 0))
 
     # ------------------------------------------------------------ navigation
@@ -1305,6 +1435,7 @@ class SmartSorterApp(StoragePage):
         self.storage_progress.repaint()
         self._redraw_charts()
         self._draw_storage_meters()
+        self._fill_suggestions()
         self._refresh_about()
         self._style_chrome()
         self.toast.hide(animate=False)
@@ -1405,7 +1536,10 @@ class SmartSorterApp(StoragePage):
             return False
 
         self.config_path = path
+        previous_schedule = self.settings.schedule if self.settings is not None else None
         self.settings = settings
+        if previous_schedule is not None and previous_schedule != settings.schedule:
+            self._mark_schedule_handled(datetime.now())  # a new schedule starts from now, with nothing to catch up
         self._refresh_folder_choices()
         if reset_controls:
             self.recursive_var.set(settings.recursive)
@@ -1425,6 +1559,7 @@ class SmartSorterApp(StoragePage):
         if self.auto_tidy is not None and self.auto_tidy.running:
             self.auto_tidy.stop()
             self._start_auto_tidy()
+        self._refresh_schedule_status()
         return True
 
     def _refresh_folder_choices(self) -> None:
@@ -1531,6 +1666,7 @@ class SmartSorterApp(StoragePage):
                 meta=meta,
                 folders=folders,
                 recursive=recursive,
+                unreadable=len(organizer.last_plan_errors),
             )
 
         where = Path(selected_folder).name if selected_folder else "your inbox folders"
@@ -1560,7 +1696,9 @@ class SmartSorterApp(StoragePage):
             extras.append(f"{result.skipped_in_place} already in place")
         if result.duplicates:
             extras.append(f"{result.duplicates} duplicate(s)")
-        new_folders = {self.moves_by_iid[iid].destination.parent for iid in self.new_folder_rows}
+        if result.unreadable:
+            extras.append(f"{result.unreadable} couldn't be read and stay put — see the app log")
+        new_folders ={self.moves_by_iid[iid].destination.parent for iid in self.new_folder_rows}
         if new_folders:
             extras.append(f"{len(new_folders)} new folder(s)")
         extra_text = f" ({', '.join(extras)})" if extras else ""
@@ -2047,8 +2185,8 @@ class SmartSorterApp(StoragePage):
         if not self._load_config_from_entry(show_errors=True):
             return
         newest = Organizer(self.settings).newest_batch() if self.settings is not None else None
-        if newest is not None and newest.get("kind") == "recycle":
-            self.explain_recycle_restore()  # a Storage clean-up is restored from the Recycle Bin itself
+        if newest is not None and newest.get("kind") in ("recycle", "clean", "offload"):
+            self.explain_storage_batch(str(newest.get("kind")))  # Storage work isn't undone from here
             return
         if not messagebox.askyesno("Undo last batch", "Put the most recent batch of files back where they came from?"):
             return
@@ -2095,7 +2233,7 @@ class SmartSorterApp(StoragePage):
             except (OSError, ValueError, KeyError):
                 return
         try:
-            self.history_data = Organizer(settings).history(limit=5000, kinds=("move", "recycle"))
+            self.history_data = Organizer(settings).history(limit=5000, kinds=STORAGE_KINDS)
         except OSError:
             return
         self._render_history()
@@ -2112,9 +2250,15 @@ class SmartSorterApp(StoragePage):
             category_text = ", ".join(f"{name}: {count}" for name, count in sorted(
                 categories.items(), key=lambda item: -int(item[1]))) if isinstance(categories, dict) else ""
             count, undone = int(row.get("count", 0)), int(row.get("undone", 0))
-            recycled = row.get("kind") == "recycle"
-            if recycled:
-                status = f"In Recycle Bin · {format_size(int(row.get('bytes', 0) or 0))}"
+            kind = row.get("kind")
+            recycled = kind in ("recycle", "clean", "offload")
+            size = format_size(int(row.get("bytes", 0) or 0))
+            if kind == "recycle":
+                status = f"In Recycle Bin · {size}"
+            elif kind == "clean":
+                status = f"Cleaned up · {size}"
+            elif kind == "offload":
+                status = f"In Google Drive · {size}"
             else:
                 status = batch_status(count, undone)
             values = (format_local_time(row.get("timestamp", "")), relative_time(row.get("timestamp", "")),
@@ -2146,19 +2290,33 @@ class SmartSorterApp(StoragePage):
         batch = self._selected_batch()
         if batch is None or self.settings is None:
             return
-        recycled = batch.get("kind") == "recycle"
-        records = Organizer(self.settings).batch_records(str(batch.get("batch_id")), kinds=("move", "recycle"))
+        kind = str(batch.get("kind"))
+        records = Organizer(self.settings).batch_records(str(batch.get("batch_id")), kinds=STORAGE_KINDS)
         BatchDialog(self.root, self.colors, batch=batch, records=records, on_open=winshell.open_path,
                     on_reveal=winshell.reveal,
-                    on_undo=(lambda batch_id: self.explain_recycle_restore()) if recycled
+                    on_undo=(lambda batch_id: self.explain_storage_batch(kind)) if kind != "move"
                     else (lambda batch_id: self.undo_batch(batch_id)))
+
+    def explain_storage_batch(self, kind: str) -> None:
+        """Ctrl+Z / Undo on Storage work: say how to get things back instead of undoing an older sort."""
+        if kind == "clean":
+            messagebox.showinfo("Clean-ups can't be undone", "Deep clean deletes temporary files and caches, which "
+                                "apps make again when they need them, so there's nothing to put back. Leftovers "
+                                "from Downloads went to the Recycle Bin, where you can restore them.")
+        elif kind == "offload":
+            if messagebox.askyesno("Bring files back from Google Drive", "Files moved to Google Drive are brought "
+                                   "back from Storage › Google Drive (select them, then Bring back). The copy that "
+                                   "was on this PC is also in the Recycle Bin.\n\nOpen Storage › Google Drive now?"):
+                self.show_storage_tab("cloud")
+        else:
+            self.explain_recycle_restore()
 
     def _undo_selected_batch(self) -> None:
         batch = self._selected_batch()
         if batch is None:
             return
-        if batch.get("kind") == "recycle":
-            self.explain_recycle_restore()
+        if batch.get("kind") in ("recycle", "clean", "offload"):
+            self.explain_storage_batch(str(batch.get("kind")))
             return
         if int(batch.get("undone", 0)) >= int(batch.get("count", 0)):
             messagebox.showinfo("Undo batch", "Everything in this batch has already been put back.")
@@ -2615,6 +2773,34 @@ class SmartSorterApp(StoragePage):
             v["g_subfolder"].set(bool(gemini.get("suggest_subfolder", False)))
             v["g_reuse"].set(bool(gemini.get("reuse_similar_folders", True)))
             v["g_titles"].set(bool(gemini.get("describe_generic_names", True)))
+            store = raw.get("storage", {}) if isinstance(raw.get("storage"), dict) else {}
+            v["st_alerts"].set(bool(store.get("alerts", True)))
+            v["st_low"].set(str(store.get("low_space_percent", 10)))
+            v["st_weekly"].set(bool(store.get("weekly_check", True)))
+            v["st_auto"].set(bool(store.get("auto_clean", False)))
+            v["st_photos"].set(bool(store.get("similar_photos", True)))
+            v["st_folders"].set(bool(store.get("duplicate_folders", True)))
+            v["st_mindup"].set(str(store.get("min_duplicate_kb", 1024)))
+            v["st_cloud_folder"].set(str(store.get("cloud_folder", "Smart File Organizer")))
+            v["st_cloud_mb"].set(str(store.get("cloud_min_mb", 50)))
+            v["st_cloud_days"].set(str(store.get("cloud_untouched_days", 180)))
+            try:
+                plan = TidySchedule.from_raw(raw.get("schedule"))
+            except ValueError:
+                plan = TidySchedule()
+            v["sch_on"].set(plan.enabled)
+            v["sch_times"].set(", ".join(plan.times))
+            v["sch_catch"].set(plan.catch_up)
+            for index in range(len(DAY_NAMES)):
+                v[f"sch_day{index}"].set(index in plan.days)
+            self.exclude_items = [str(item) for item in store.get("exclude", []) if str(item).strip()]
+            self.exclude_list.delete(0, tk.END)
+            for item in self.exclude_items:
+                self.exclude_list.insert(tk.END, item)
+            try:
+                self.cloud_settings_label.configure(text=self._cloud_status())
+            except Exception:  # never let a damaged sign-in file stop the settings page
+                self.cloud_settings_label.configure(text="")
             has_key = bool(os.environ.get("GEMINI_API_KEY"))
             self.gemini_key_label.configure(
                 text="✓ An API key is set in the GEMINI_API_KEY environment variable." if has_key else
@@ -2703,11 +2889,55 @@ class SmartSorterApp(StoragePage):
                          "suggest_subfolder": bool(v["g_subfolder"].get()),
                          "reuse_similar_folders": bool(v["g_reuse"].get()),
                          "describe_generic_names": bool(v["g_titles"].get())}
+        store = raw.get("storage", {}) if isinstance(raw.get("storage"), dict) else {}
+        folder = str(v["st_cloud_folder"].get()).strip().strip("/\\") or "Smart File Organizer"
+        if any(character in folder for character in '<>:"|?*\\/'):
+            raise ValueError("The Google Drive folder must be a plain folder name")
+        raw["storage"] = {**store, "alerts": bool(v["st_alerts"].get()),
+                          "low_space_percent": min(50, whole("st_low", "Low space percentage", 1)),
+                          "weekly_check": bool(v["st_weekly"].get()), "auto_clean": bool(v["st_auto"].get()),
+                          "similar_photos": bool(v["st_photos"].get()),
+                          "duplicate_folders": bool(v["st_folders"].get()),
+                          "min_duplicate_kb": whole("st_mindup", "Smallest duplicate size", 1),
+                          "exclude": list(self.exclude_items), "cloud_folder": folder,
+                          "cloud_min_mb": whole("st_cloud_mb", "Google Drive size", 1),
+                          "cloud_untouched_days": whole("st_cloud_days", "Google Drive days", 0)}
+        days = tuple(index for index in range(len(DAY_NAMES)) if v[f"sch_day{index}"].get())
+        if not days:
+            raise ValueError("Pick at least one day for the scheduled tidy")
+        raw["schedule"] = TidySchedule(enabled=bool(v["sch_on"].get()), days=days,
+                                       times=parse_times(str(v["sch_times"].get())),
+                                       catch_up=bool(v["sch_catch"].get())).to_raw()
         return raw
+
+    def _add_exclude(self) -> None:
+        selected = filedialog.askdirectory(title="Never offer files from this folder", initialdir=str(Path.home()))
+        if selected:
+            value = str(Path(selected))
+            if value.casefold() not in [item.casefold() for item in self.exclude_items]:
+                self.exclude_items.append(value)
+                self.exclude_list.insert(tk.END, value)
+                self._mark_settings_dirty()
+
+    def _remove_exclude(self) -> None:
+        selection = self.exclude_list.curselection()
+        if not selection:
+            return
+        index = selection[0]
+        self.exclude_list.delete(index)
+        del self.exclude_items[index]
+        self._mark_settings_dirty()
 
     def save_settings(self) -> None:
         try:
             raw = self._collect_settings_raw()
+            plan = TidySchedule.from_raw(raw["schedule"])
+            turning_on = plan.enabled and not (self.settings is not None and self.settings.schedule.enabled)
+            stop_auto_tidy = False
+            if turning_on:
+                proceed, stop_auto_tidy = self._confirm_schedule(plan, len(raw["inbox_folders"]))
+                if not proceed:
+                    return
             config_store.save_raw(self.config_path, raw)
         except (OSError, ValueError, KeyError) as exc:
             messagebox.showerror("Couldn't save settings", str(exc))
@@ -2715,6 +2945,11 @@ class SmartSorterApp(StoragePage):
         self._set_settings_dirty(False)
         self._invalidate_preview()
         self._load_config_from_entry(show_errors=True, reset_controls=True)
+        if stop_auto_tidy:
+            self._set_auto_tidy(False)
+        if turning_on:
+            self.toast.show(f"✓  Saved. Your inbox folders will be sorted {plan.describe()}.", duration_ms=6000)
+            return
         self.toast.show("✓  Settings saved. A backup of the previous file was kept as config.json.bak.", duration_ms=6000)
 
     def _toggle_startup(self) -> None:
@@ -2798,23 +3033,41 @@ class SmartSorterApp(StoragePage):
         else:
             title = "Auto-tidy is off"
             self.auto_pill_var.set(f"○  {title}")
-            detail = "Click to sort new files automatically"
+            next_tidy = self._next_tidy()
+            detail = f"Next tidy {next_tidy}" if next_tidy else "Click to sort new files automatically"
         self.sidebar.set_auto(running, title, detail)
 
     def _handle_auto_round(self, result: TidyRound) -> None:
+        who = "Scheduled tidy" if result.scheduled else "Auto-tidy"
+        again = "at the next scheduled tidy" if result.scheduled else "later"
+        if result.scheduled:
+            self._record_schedule_run(self._scheduled_note(result))
+        for failed, reason in result.failures:
+            log.warning("%s couldn't move %s (%s); will retry", who, failed.source, reason)
+        if result.moves:
+            log.info("%s batch %s moved %d file(s)", who, result.batch_id, len(result.moves))
         if result.error:
+            log.error("%s round failed: %s", who, result.error)
             self.last_auto_round = f"Last check hit a problem: {result.error[:80]}"
-            self.status_var.set(f"Auto-tidy problem: {result.error}")
+            self.status_var.set(f"{who} problem: {result.error}")
             return
         moved = [move for move in result.moves if move.note != "duplicate skipped"]
-        if not moved and not result.failures:
+        if not moved:
+            if result.failures:
+                self.status_var.set(f"{who} will try {len(result.failures)} file(s) again {again} — "
+                                    "they're open in another program or busy")
+            elif result.skipped:
+                names = ", ".join(path.name for path, _ in result.skipped[:2])
+                self.status_var.set(f"{who} left {names} alone — it couldn't be read (details in the app log)")
+            elif result.scheduled:
+                self.status_var.set("Scheduled tidy found nothing new to sort")
             return
         if self.settings is not None:
             self._notify_moves(moved, self.settings)
         self.last_auto_round = f"Last sorted {len(moved)} file(s) at {time.strftime('%H:%M')}"
-        status = f"Auto-tidy sorted {len(moved)} file(s)"
+        status = f"{who} sorted {len(moved)} file(s)"
         if result.failures:
-            status += f" · {len(result.failures)} busy file(s) will be retried"
+            status += f" · {len(result.failures)} busy file(s) will be retried {again}"
         self.status_var.set(status)
         actions: list[tuple[str, Callable[[], None]]] = []
         if moved and result.batch_id:
@@ -2822,14 +3075,134 @@ class SmartSorterApp(StoragePage):
             actions.append(("Undo", lambda: self.undo_batch(batch_id, confirm=False)))
             actions.append(("Open folder", lambda: winshell.open_path(moved[0].destination.parent)))
         names = ", ".join(move.source.name for move in moved[:2]) + ("…" if len(moved) > 2 else "")
-        self.toast.show(f"✓  Auto-tidy sorted {names}", actions, duration_ms=10000)
+        self.toast.show(f"✓  {who} sorted {names}", actions, duration_ms=10000)
         self._files_changed()
+
+    # -------------------------------------------------------- scheduled tidy
+    def _next_tidy(self, now: datetime | None = None) -> str:
+        """When the next scheduled tidy is, in words; empty while there's no schedule."""
+        plan = self.settings.schedule if self.settings is not None else None
+        if plan is None or not plan.enabled:
+            return ""
+        moment = now or datetime.now()
+        slot = next_slot(plan, moment)
+        return describe_moment(slot, moment) if slot is not None else ""
+
+    def _schedule_running(self) -> bool:
+        return self.schedule_worker is not None and self.schedule_worker.is_alive()
+
+    def _refresh_schedule_status(self) -> None:
+        """Update the Settings line and the sidebar, when what they say has changed."""
+        now = datetime.now()
+        next_tidy = self._next_tidy(now)
+        parts = [f"Next: {next_tidy}"] if next_tidy else []
+        last = parse_moment(self.ui_state.schedule_last_run)
+        if last is not None:
+            note = self.ui_state.schedule_last_note
+            parts.append(f"Last: {describe_moment(last, now)}" + (f", {note}" if note else ""))
+        line = "   ·   ".join(parts) or "Off for now. Switch it on, choose your days and times, then save."
+        if self._schedule_running():
+            line = "Tidying your inbox folders now…"
+        elif next_tidy and ((self.auto_tidy is not None and self.auto_tidy.running) or self.paused_until > 0):
+            line += "\nAuto-tidy is on too, so new files are sorted as they arrive and the schedule has little left to do."
+        elif next_tidy and not self.startup_var.get():
+            line += "\nThe app has to be running at these times, and it doesn't open at sign-in. You can change that under App, below."
+        if line != self.schedule_line:
+            self.schedule_line = line
+            self.schedule_status_var.set(line)
+            self._refresh_auto_pill()
+
+    def _mark_schedule_handled(self, moment: datetime) -> None:
+        self.ui_state.schedule_handled = moment.isoformat(timespec="seconds")
+        save_state(self.state_file, self.ui_state)
+
+    def _record_schedule_run(self, note: str) -> None:
+        self.ui_state.schedule_last_run = datetime.now().isoformat(timespec="seconds")
+        self.ui_state.schedule_last_note = note
+        save_state(self.state_file, self.ui_state)
+        self._refresh_schedule_status()
+
+    @staticmethod
+    def _scheduled_note(result: TidyRound) -> str:
+        moved = sum(move.note != "duplicate skipped" for move in result.moves)
+        busy = len(result.failures)
+        if result.error:
+            return "it hit a problem (details in the app log)"
+        if moved:
+            return f"sorted {moved} file{'' if moved == 1 else 's'}" + (f", {busy} busy" if busy else "")
+        return f"{busy} busy file{'' if busy == 1 else 's'} left for next time" if busy else "nothing new to sort"
+
+    def _confirm_schedule(self, plan: TidySchedule, folders: int) -> tuple[bool, bool]:
+        """Ask before the schedule starts moving files: (go ahead, turn auto-tidy off)."""
+        if (self.auto_tidy is not None and self.auto_tidy.running) or self.paused_until > 0:
+            answer = messagebox.askyesnocancel(
+                "Auto-tidy is on too",
+                f"Auto-tidy already sorts new files as they arrive, so a schedule would have little left to do.\n\n"
+                f"Sort only {plan.describe()} from now on?\n\n"
+                "Yes: turn auto-tidy off and use the schedule.\nNo: keep auto-tidy on as well.")
+            return answer is not None, answer is True
+        return messagebox.askyesno(
+            "Turn on scheduled tidy",
+            f"Your {folders} inbox folder(s) will be sorted {plan.describe()}, including files that are already "
+            "there.\n\nEvery batch shows up in Activity and can be undone. Turn it on?"), False
+
+    def _schedule_tick(self, now: datetime | None = None) -> None:
+        """Start the scheduled tidy when one is due."""
+        plan = self.settings.schedule if self.settings is not None else None
+        if plan is None or not plan.enabled:
+            return
+        moment = now or datetime.now()
+        handled = parse_moment(self.ui_state.schedule_handled)
+        if handled is None or handled > moment + CLOCK_SLIP:
+            self._mark_schedule_handled(moment)  # first look at this schedule, or the clock was wound back
+            return
+        decision = decide(plan, handled, moment)
+        if decision == SKIP:
+            log.info("Missed a scheduled tidy while the app wasn't running; catching up is off")
+            self._mark_schedule_handled(moment)
+        elif decision == RUN and not self.busy and self.paused_until <= 0 and not self._schedule_running():
+            # Busy or paused: it stays due, and runs as soon as that's over.
+            self._mark_schedule_handled(moment)
+            self.run_scheduled_tidy()
+
+    def run_scheduled_tidy(self) -> bool:
+        """Sort the inbox folders once. Returns False when something else is using them."""
+        if self.settings is None or self.busy or self._schedule_running():
+            return False
+        if self.auto_tidy is not None and self.auto_tidy.running:
+            self.auto_tidy.poke()  # one sorter at a time; auto-tidy is already on the job
+            self.status_var.set("Checking your inbox folders now…")
+            self._record_schedule_run("auto-tidy checked")
+            return True
+        settings = self.settings
+        self.status_var.set("Tidying your inbox folders…")
+        self.schedule_worker = threading.Thread(
+            target=lambda: self.auto_queue.put(tidy_once(settings, lock=self.fs_lock)),
+            name="scheduled-tidy", daemon=True)
+        self.schedule_worker.start()
+        self._refresh_schedule_status()
+        return True
+
+    def _tidy_now(self) -> None:
+        if self.settings is None:
+            return
+        running = self.auto_tidy is not None and self.auto_tidy.running
+        if not running and not messagebox.askyesno(
+                "Tidy now", f"Sort the files in your {len(self.settings.inbox_folders)} inbox folder(s) now, "
+                            "without a preview?\n\nThe batch shows up in Activity and can be undone."):
+            return
+        self.run_scheduled_tidy()
+
+    def show_schedule_settings(self) -> None:
+        self._bring_to_front()
+        self._show_page("settings")
+        self.settings_scroller.canvas.yview_moveto(0)  # the section is near the top
 
     # ---------------------------------------------------------------- about
     def _about_targets(self) -> dict[str, Path]:
         data_dir = self.config_path.parent
         targets = {"Settings file": self.config_path, "App data folder": data_dir,
-                   "Error log": data_dir / "desktop-error.log"}
+                   "App log": applog.log_dir(data_dir)}
         if self.settings is not None:
             targets["History log"] = self.settings.log_file
         return targets
@@ -2841,7 +3214,7 @@ class SmartSorterApp(StoragePage):
         if not path.exists():
             messagebox.showinfo("Not there yet", f"This file doesn't exist yet:\n{path}")
             return
-        if path.is_file() and name != "Error log":
+        if path.is_file():
             winshell.reveal(path)
         else:
             winshell.open_path(path)
@@ -2883,8 +3256,29 @@ class SmartSorterApp(StoragePage):
                                        "stack them on the Folders page"))
             if gemini.enabled and gemini.describe_generic_names:
                 checks.append(("good", "Files with meaningless names get a short description"))
+            options = self.settings.storage
+            for warning in self.space_warnings:
+                checks.append(("warn", f"{warning} — see Storage › Suggestions"))
+            checks.append(("good", "Low-space alerts are on") if options.alerts else
+                          ("off", "Low-space alerts are off"))
+            if options.auto_clean:
+                checks.append(("good", "Temporary files and crash reports are cleared once a week"))
+            elif options.weekly_check:
+                checks.append(("good", "Junk is checked once a week (nothing is cleared without you)"))
+            try:
+                cloud_line = self._cloud_status()
+                checks.append(("good" if self.cloud_target_set() else "off", cloud_line))
+            except Exception:  # a damaged sign-in file must not break the health check
+                checks.append(("warn", "Google Drive sign-in can't be read — connect it again"))
         running = self.auto_tidy is not None and self.auto_tidy.running
         checks.append(("good" if running else "off", "Auto-tidy is " + ("on" if running else "off")))
+        next_tidy = self._next_tidy()
+        if next_tidy and not winshell.startup_enabled():
+            checks.append(("warn", f"Scheduled tidy is on (next {next_tidy}), but only runs while the app is open "
+                                   "— turn on opening at sign-in"))
+        else:
+            checks.append(("good", f"Scheduled tidy is on — next {next_tidy}") if next_tidy else
+                          ("off", "Scheduled tidy is off"))
         if self.tray is not None:
             checks.append(("good", "In the notification area — closing the window keeps it running"
                            if self.ui_state.close_to_tray else "In the notification area"))
@@ -2909,6 +3303,15 @@ class SmartSorterApp(StoragePage):
                 pass
         self.tick_count += 1
         try:
+            self._tick_work()
+        finally:
+            # One bad round must never stop auto-tidy results, the tray or
+            # Explorer hand-offs from being handled for the rest of the day.
+            if not self.closing:
+                self.tick_id = self.root.after(500, self._tick)
+
+    def _tick_work(self) -> None:
+        try:
             while True:
                 self._handle_auto_round(self.auto_queue.get_nowait())
         except queue.Empty:
@@ -2917,6 +3320,8 @@ class SmartSorterApp(StoragePage):
             self.paused_until = 0.0
             self._start_auto_tidy()
             self.status_var.set("Auto-tidy is back on after its pause")
+        if self.watch_storage and time.time() - self.space_last_watch >= 600:
+            self.storage_watch_tick()
         if self.tick_count % 2 == 0:
             if self.auto_tidy is not None:
                 self._refresh_auto_pill()
@@ -2929,7 +3334,9 @@ class SmartSorterApp(StoragePage):
                         self.open_folder_request(folder)
                     elif request.get("show", True):
                         self._bring_to_front()
-        self.tick_id = self.root.after(500, self._tick)
+            self._refresh_schedule_status()
+            if time.monotonic() >= self.schedule_ready_at:
+                self._schedule_tick()
 
     def _notify_moves(self, moves: list[PlannedMove], settings: Settings) -> None:
         if not settings.notifications.enabled:
@@ -3007,6 +3414,8 @@ class SmartSorterApp(StoragePage):
             if isinstance(payload, ScanCancelled):
                 self.status_var.set("Scan cancelled — nothing was changed")
                 return
+            if isinstance(payload, BaseException):
+                log.error("Task failed: %s", payload, exc_info=(type(payload), payload, payload.__traceback__))
             self.status_var.set("Ready")
             messagebox.showerror("Smart File Organizer", str(payload))
             return
@@ -3093,6 +3502,9 @@ class SmartSorterApp(StoragePage):
             save_state(self.state_file, self.ui_state)
         else:
             self._save_ui_state()
+        if self._schedule_running():
+            # Held for good: moves under way finish, and a tidy still planning can't start any.
+            self.fs_lock.acquire(timeout=SCHEDULE_QUIT_WAIT)
         self.root.destroy()
 
     # ------------------------------------------------------------------ tray
@@ -3117,18 +3529,24 @@ class SmartSorterApp(StoragePage):
             line = "Auto-tidy on" + (f" · {self.last_auto_round}" if self.last_auto_round else "")
         else:
             line = "Auto-tidy off"
-        tray.set_tooltip(f"Smart File Organizer\n{line}")
-        state = (running, paused, self.busy)
+        low = next((text for text in self.space_warnings if "low" in text or "full" in text), "")
+        next_tidy = self._next_tidy()
+        tray.set_tooltip("\n".join(filter(None, ("Smart File Organizer", line, low,
+                                                 f"Next tidy {next_tidy}" if next_tidy else ""))))
+        scheduled = bool(next_tidy)
+        state = (running, paused, self.busy, bool(low), scheduled)
         if state == self.tray_menu_state:
             return
         self.tray_menu_state = state
         tray.set_menu([
             MenuItem("Open Smart File Organizer", "open", default=True),
             MenuItem("Find a file…", "find"),
+            MenuItem("Free up space…" + ("  (running low)" if low else ""), "space"),
             SEPARATOR,
-            MenuItem("Tidy inboxes now" if running else "Preview inboxes…", "tidy", enabled=not self.busy),
+            MenuItem("Tidy inboxes now" if running or scheduled else "Preview inboxes…", "tidy", enabled=not self.busy),
             MenuItem("Resume auto-tidy" if paused else "Auto-tidy", "auto", checked=running),
             MenuItem("Pause auto-tidy for 1 hour", "pause", enabled=running),
+            MenuItem("Scheduled tidy…", "schedule", checked=scheduled),
             SEPARATOR,
             MenuItem("Quit", "quit"),
         ])
@@ -3143,8 +3561,9 @@ class SmartSorterApp(StoragePage):
                 self._tray_command(tray.commands.get_nowait())
         except queue.Empty:
             pass
-        if not self.closing:
-            self.tray_job = self.root.after(150, self._poll_tray)
+        finally:
+            if not self.closing and self.tray is not None:
+                self.tray_job = self.root.after(150, self._poll_tray)
 
     def _tray_command(self, command: str) -> None:
         if command == SESSION_END:
@@ -3159,10 +3578,15 @@ class SmartSorterApp(StoragePage):
         elif command == "find":
             self._bring_to_front()
             self.open_find()
+        elif command == "space":
+            self._bring_to_front()
+            self.show_storage_tab("suggest")
         elif command == "tidy":
             if running and self.auto_tidy is not None:
                 self.auto_tidy.poke()
                 self.status_var.set("Checking your inbox folders now…")
+            elif self._next_tidy():
+                self.run_scheduled_tidy()
             elif not self.busy:
                 self._bring_to_front()
                 self._show_page("plan")
@@ -3177,6 +3601,8 @@ class SmartSorterApp(StoragePage):
                 self._set_auto_tidy(True)
         elif command == "pause":
             self.pause_auto_tidy(3600)
+        elif command == "schedule":
+            self.show_schedule_settings()
         elif command == "quit":
             self.quit_app(confirm=False)
         self._sync_tray()
@@ -3257,7 +3683,7 @@ class SmartSorterApp(StoragePage):
 
 
 def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str | None = None,
-        background: bool = False) -> int:
+        background: bool = False, notice: str | None = None) -> int:
     if os.name == "nt":
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartFileOrganizer.Desktop")
@@ -3270,6 +3696,6 @@ def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str
     if icon.exists():
         root.iconbitmap(default=str(icon))
     SmartSorterApp(root, config_path, handoff_dir=handoff_dir, start_folder=start_folder, background=background,
-                   tray=True)
+                   tray=True, notice=notice, watch_storage=True)
     root.mainloop()
     return 0

@@ -18,6 +18,7 @@ STATE_SORTED = "sorted"
 STATE_PUT_BACK = "put back"
 STATE_RECYCLED = "recycled"
 STATE_MISSING = "missing"
+STATE_CLOUD = "in Google Drive"
 
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -35,6 +36,8 @@ class Trail:
     operation_id: str = ""           # the move that put it at ``path`` (for Put back)
     batch_id: str = ""
     moves: int = 0
+    link: str = ""                   # where it is in Google Drive, when it was moved there
+    cloud_id: str = ""               # the move to Google Drive (for bringing it back)
     _haystack: str = ""
 
     @property
@@ -96,7 +99,8 @@ def build_index(records: Iterable[dict[str, object]]) -> list[Trail]:
             if trail is None or record.get("status") == "followed":
                 continue
             restored = record.get("restored_to")
-            at.pop(_key(trail.path), None)
+            if at.get(_key(trail.path)) is trail:  # another file may have taken the spot since
+                at.pop(_key(trail.path))
             if restored:
                 trail.path = Path(str(restored))
                 trail.state = STATE_PUT_BACK
@@ -108,7 +112,7 @@ def build_index(records: Iterable[dict[str, object]]) -> list[Trail]:
             trail.timestamp = str(record.get("timestamp", trail.timestamp))
             trail.operation_id = ""
             trail._haystack = ""
-        elif event == "recycle":
+        elif event in ("recycle", "offload"):
             source = str(record.get("source", ""))
             if not source:
                 continue
@@ -117,10 +121,29 @@ def build_index(records: Iterable[dict[str, object]]) -> list[Trail]:
                 trail = Trail(path=Path(source), names=[Path(source).name], first_seen=Path(source),
                               category=str(record.get("category", "")))
                 trails.append(trail)
-            trail.state = STATE_RECYCLED
+            if event == "offload":
+                trail.state = STATE_CLOUD
+                trail.link = str(record.get("link", "") or record.get("remote_path", ""))
+                trail.cloud_id = str(record.get("operation_id", ""))
+                by_operation[trail.cloud_id] = trail
+            else:
+                trail.state = STATE_RECYCLED
             trail.timestamp = str(record.get("timestamp", trail.timestamp))
             trail.operation_id = ""
             trail._haystack = ""
+        elif event == "cloud-restore":
+            trail = by_operation.get(str(record.get("offload_id", "")))
+            restored = record.get("restored_to")
+            if trail is None or not restored:
+                continue
+            trail.path = Path(str(restored))
+            if trail.path.name not in trail.names:
+                trail.names.append(trail.path.name)
+            trail.state = STATE_PUT_BACK
+            trail.link = trail.cloud_id = ""
+            trail.timestamp = str(record.get("timestamp", trail.timestamp))
+            trail._haystack = ""
+            at[_key(trail.path)] = trail
     trails.sort(key=lambda trail: trail.timestamp, reverse=True)
     return trails
 
@@ -159,6 +182,8 @@ def search(trails: Iterable[Trail], query: str, *, limit: int = 200) -> list[Tra
 
 def refresh_state(trail: Trail) -> str:
     """Re-check a sorted or put-back file on disk; it may have been moved by hand."""
+    if trail.state == STATE_CLOUD:
+        return STATE_CLOUD
     if trail.state in (STATE_SORTED, STATE_PUT_BACK) and not trail.path.exists():
         return STATE_MISSING
     return trail.state

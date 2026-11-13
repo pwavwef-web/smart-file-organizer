@@ -12,7 +12,7 @@ from .config import DEFAULT_IGNORED_EXTENSIONS, Settings, load_settings
 
 
 def read_raw(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as handle:
+    with path.open("r", encoding="utf-8-sig") as handle:  # a hand-edited file may start with a BOM
         raw = json.load(handle)
     if not isinstance(raw, dict):
         raise ValueError("The settings file must contain a JSON object")

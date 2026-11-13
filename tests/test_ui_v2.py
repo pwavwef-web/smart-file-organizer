@@ -184,6 +184,99 @@ class CopyStackPageTests(AppTestCase):
         self.assertFalse(raw["gemini"]["describe_generic_names"])
 
 
+class BatchCopyTests(AppTestCase):
+    """The Copy button beside each path in Batch details. The real clipboard is left alone."""
+
+    def open_batch(self, records: list[dict], kind: str = "move"):
+        from smart_sorter.ui_dialogs import BatchDialog
+
+        self.root.geometry("900x600+-4000+-4000")  # shown, so the rows get a place, but off screen
+        self.root.deiconify()
+        dialog = BatchDialog(self.root, self.app.colors, batch={"batch_id": "b", "kind": kind, "timestamp": ""},
+                             records=records, on_open=lambda path: None, on_reveal=lambda path: None,
+                             on_undo=lambda batch_id: None)
+        self.settle(lambda: dialog.button_rows)
+        self.copied: list[str] = []
+        for name, stand_in in (("clipboard_clear", lambda: self.copied.clear()),
+                               ("clipboard_append", self.copied.append)):
+            patcher = patch.object(dialog, name, stand_in)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return dialog
+
+    def settle(self, condition) -> None:
+        deadline = time.monotonic() + 5
+        while not condition() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.01)
+        self.root.update()
+        self.assertTrue(condition(), "timed out")
+
+    def moved(self, name: str, **extra) -> dict:
+        return {"source": str(self.inbox / name), "destination": str(self.base / "sorted" / "Music" / name),
+                "category": "Audio", **extra}
+
+    def test_each_row_copies_its_whole_file_path(self) -> None:
+        records = [self.moved("Ko Ye Tε_ Greetings in Kasem.wav"), self.moved("back.wav", undone=True)]
+        dialog = self.open_batch(records)
+        self.assertEqual(dialog.button_rows, ["0", "1"])
+        dialog.copy_buttons[0].invoke()
+        self.assertEqual(self.copied, [records[0]["destination"]])
+        dialog.copy_buttons[1].invoke()
+        self.assertEqual(self.copied, [records[1]["source"]])  # put back, so it's where it came from
+        self.settle(lambda: dialog.copy_buttons[1].cget("text") == "Copied")
+        self.assertEqual(dialog.copy_buttons[0].cget("text"), "Copy")
+        dialog.after_cancel(dialog.copied_job)  # stands in for the timer running out
+        dialog._copied_over()
+        self.settle(lambda: dialog.copy_buttons[1].cget("text") == "Copy")
+        dialog.tree.selection_set("0")  # a selected row's button is drawn for that row's colour
+        self.settle(lambda: dialog.copy_buttons[0].cget("style") == "Selected.Small.TButton")
+        self.assertEqual(dialog.copy_buttons[1].cget("style"), "Small.TButton")
+
+    def test_the_button_sits_right_beside_a_short_path(self) -> None:
+        dialog = self.open_batch([{"source": r"C:\in\a.wav", "destination": r"C:\Music\a.wav", "category": "Audio"}])
+        tree = dialog.tree
+        path_x, _, path_width, _ = tree.bbox("0", "folder")
+        self.assertLessEqual(path_x + path_width, int(dialog.copy_buttons[0].place_info()["x"]))
+        self.assertLess(path_width, int(350 * dialog.scale))
+        self.assertLessEqual(int(dialog.copy_buttons[0].place_info()["x"]), path_x + path_width + int(4 * dialog.scale))
+
+    def test_recycled_rows_and_removed_folders_copy_where_they_were(self) -> None:
+        dialog = self.open_batch([self.moved("gone.pdf", event="recycle")], kind="recycle")
+        self.assertEqual(dialog._full_path("0"), str(self.inbox / "gone.pdf"))
+        dialog.destroy()
+        folders = [str(self.base / "one"), str(self.base / "two")]
+        dialog = self.open_batch([{"event": "clean", "category": "Empty folders", "files": 2, "source": str(self.base),
+                                   "destination": "Removed", "folders": folders}], kind="clean")
+        self.assertEqual(dialog._full_path("0-1"), folders[1])
+        self.assertEqual(dialog._full_path("0"), str(self.base))
+
+    def test_the_buttons_follow_the_rows_when_the_list_scrolls(self) -> None:
+        records = [self.moved(f"song {number}.wav") for number in range(60)]
+        dialog = self.open_batch(records)
+        self.assertLess(len(dialog.button_rows), 60)
+        dialog.copy_buttons[0].event_generate("<MouseWheel>", delta=-120)  # the wheel still scrolls over a button
+        self.settle(lambda: dialog.button_rows[0] != "0")
+        dialog.tree.yview_moveto(1.0)
+        self.settle(lambda: dialog.button_rows[-1] == "59")
+        self.assertEqual(len([button for button in dialog.copy_buttons if button.winfo_manager()]),
+                         len(dialog.button_rows))
+        first = dialog.button_rows[0]
+        inset = int(2 * dialog.scale)
+        self.assertEqual(int(dialog.copy_buttons[0].place_info()["y"]), dialog.tree.bbox(first, "copy")[1] + inset)
+        dialog.copy_buttons[0].invoke()
+        self.assertEqual(self.copied, [records[int(first)]["destination"]])
+
+    def test_closing_while_it_says_copied_leaves_no_timer(self) -> None:
+        dialog = self.open_batch([self.moved("a.wav")])
+        dialog.copy_buttons[0].invoke()
+        job = dialog.copied_job
+        self.assertIsNotNone(job)
+        dialog.destroy()
+        self.root.update()
+        self.assertNotIn(job, self.root.tk.splitlist(self.root.tk.call("after", "info")))
+
+
 class TrayTests(AppTestCase):
     tray = True
 
@@ -238,7 +331,7 @@ class TrayTests(AppTestCase):
         self.assertIsNone(self.app.auto_tidy)
         self.assertGreater(self.app.paused_until, time.time() + 3000)
         self.assertEqual(self.app.sidebar.auto_title, "Auto-tidy paused")
-        self.assertEqual(self.app.tray_menu_state, (False, True, False))
+        self.assertEqual(self.app.tray_menu_state, (False, True, False, False, False))
         self.app._save_ui_state()
         self.assertTrue(load_state(state_path(self.config)).auto_tidy)  # still on for next time
 
