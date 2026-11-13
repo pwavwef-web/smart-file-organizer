@@ -1,0 +1,157 @@
+<h1>Tidy Days: Building a File Organizer That Sorted 1,332 of My Files</h1>
+
+<p>My Downloads folder, my Desktop and my Screenshots folder had one thing in common: files went in and never came out. On 8 August 2026 I started writing a script to fix that. Eighty-nine days later, that script is a Windows app called <strong>Tidy Days</strong>. It sits in my notification area and sorts new files as they land. So far it has moved 1,332 of my files, and I have had to put 32 of them back.</p>
+
+<p>This is a case study of how it got there: the rules I set before writing any code, the problems that only showed up on real files, and what three months of daily use actually shows.</p>
+
+<figure>
+  <img src="https://raw.githubusercontent.com/pwavwef-web/smart-file-organizer/main/smart-file-organizer-process.png" alt="The original Smart File Organizer pipeline: new files land in Downloads or Desktop, local rules classify them first, Gemini helps when unsure, and files are routed to real Windows folders such as Videos, Music, Pictures and Documents" style="width:100%; height:auto; border-radius:12px;">
+  <figcaption>The first pipeline diagram, drawn in August 2026 when Tidy Days was still a command-line tool. Image: <a href="https://github.com/pwavwef-web/smart-file-organizer" target="_blank" rel="noopener">Smart File Organizer on GitHub</a>.</figcaption>
+</figure>
+
+<h2>At a glance</h2>
+
+<ul>
+  <li><strong>What it is:</strong> a desktop app for Windows 10 and 11 that tidies Downloads, Desktop and Screenshots. It shows every move before it happens, can undo any of them, and also comes as a command-line tool.</li>
+  <li><strong>Who built it:</strong> me, working alone, with Anthropic's Claude as a pair programmer on the larger releases.</li>
+  <li><strong>How long it took:</strong> 89 days from first commit to version 2.0.0, with five numbered releases in the last six days.</li>
+  <li><strong>What it's made of:</strong> about 12,600 lines of Python in 35 modules, checked by 170 automated tests. The core engine needs nothing beyond the Python standard library.</li>
+  <li><strong>What it did:</strong> sorted 1,332 files into 271 folders, with 2.4% undone, and cleared 1.3 GB to the Recycle Bin.</li>
+</ul>
+
+<h2>The problem: three folders that never empty</h2>
+
+<p>Most new files on a Windows PC land in one of three places. Downloads catches everything from the browser. The Desktop catches whatever needed to be "somewhere handy". The Screenshots folder catches every screen grab.</p>
+
+<p>Nothing moves those files on. When I first ran the sorter, 402 files were waiting. Since then, screenshots have been the biggest stream by far: 596 of the 1,332 files it has moved came from the Screenshots folder alone.</p>
+
+<p>Three things make this mess hard to clear by hand:</p>
+
+<ul>
+  <li><strong>Names say nothing.</strong> <code>Screenshot 2026-11-04 191104.png</code>, <code>IMG_1234.jpg</code> and <code>download (3).jpg</code> don't tell you what they show. Sorting them means opening every single one.</li>
+  <li><strong>Copies pile up.</strong> Download a report twice and Windows hands you <code>Report (1)</code>, then <code>Report (2)</code>. Which one is current? Good luck.</li>
+  <li><strong>File type is a weak signal.</strong> Sending every PNG to Pictures puts code screenshots next to family photos. On day one, 383 of those 402 files were sorted by their extension alone.</li>
+</ul>
+
+<p>The usual fixes trade one problem for another. A script that moves files silently is fast but hard to trust. Sorting by hand is safe but never finished. I wanted something in between: a tool that sorts on its own, shows its reasons, and always leaves a way back.</p>
+
+<h2>The rules I set before writing code</h2>
+
+<p>One rule held from the very first commit: <strong>nothing moves until I can see where it's going and how to bring it back.</strong> Everything else follows from that.</p>
+
+<ul>
+  <li><strong>Preview first.</strong> A scan only plans. Files move after an explicit <em>Organize</em> in the app, or the <code>--apply</code> flag on the command line.</li>
+  <li><strong>Never lose a file.</strong> Nothing is overwritten and nothing is deleted outright. Identical duplicates are caught with a SHA-256 hash and set aside, and every move is logged so any batch can be undone.</li>
+  <li><strong>Local rules before AI.</strong> Google's <a href="https://ai.google.dev/gemini-api/docs" target="_blank" rel="noopener">Gemini</a> only sees a file when no local rule matches. It is off on a fresh install, and sending images, PDFs or document text are separate switches.</li>
+  <li><strong>Use the folders Windows already has.</strong> Destinations resolve through the <a href="https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath" target="_blank" rel="noopener">Win32 Known Folder API</a>, so a Pictures folder moved to another drive still works.</li>
+  <li><strong>Stay out of the way.</strong> Once trusted, it should run all day with no console window and no noticeable power use.</li>
+</ul>
+
+<p>There were constraints too. It is Windows-only by design. The interface had to fit my own screen, a 1920 &times; 1080 display at 150% scaling, which leaves about 1280 &times; 720 logical pixels to work with. And because I was the only developer, a feature didn't count as done until it shipped as an installed release on my own PC.</p>
+
+<h2>How Tidy Days works</h2>
+
+<p>One engine does all the sorting, whether the desktop app, auto-tidy in the tray or the command line starts it. Every file passes the same checks in the same order, and every move lands in the same log.</p>
+
+<figure>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 644" role="img" aria-label="Every file takes the same six steps, and undo can walk any move back" style="width:100%;height:auto;display:block;font-family:var(--sans,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif)"><title>Every file takes the same six steps, and undo can walk any move back</title><defs><marker id="td-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--muted,#6f6a63)"/></marker><marker id="td-undo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" style="fill:var(--accent,#8b2432)"/></marker></defs><text x="24" y="28" style="fill:var(--ink,#171717);font-size:15px;font-weight:600">Every file takes the same six steps, and undo can walk any move back</text><g style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.75;stroke-width:1.25"><path d="M274 104V128" marker-end="url(#td-arrow)"/><path d="M274 184V208" marker-end="url(#td-arrow)"/><path d="M274 316V340" marker-end="url(#td-arrow)"/><path d="M274 412V436" marker-end="url(#td-arrow)"/><path d="M274 492V516" marker-end="url(#td-arrow)"/><path d="M177 272H205" marker-end="url(#td-arrow)"/><path d="M342 272H370" marker-end="url(#td-arrow)"/><path d="M524 544H542V448H560" marker-end="url(#td-arrow)"/><path d="M542 520H560" marker-end="url(#td-arrow)"/><path d="M542 544V592H560" marker-end="url(#td-arrow)"/></g><path d="M648 420V76H524" marker-end="url(#td-undo)" style="fill:none;stroke:var(--accent,#8b2432);stroke-width:1.5"/><text x="586" y="68" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">puts files back</text><rect x="24" y="48" width="500" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="40" y="72" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">1. A new file lands</text><text x="40" y="88" style="fill:var(--muted,#6f6a63);font-size:11.5px">Downloads, Desktop or Screenshots</text><rect x="24" y="128" width="500" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="40" y="152" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">2. Wait and filter</text><text x="40" y="168" style="fill:var(--muted,#6f6a63);font-size:11.5px">Partial downloads, shortcuts and hidden files are skipped</text><rect x="24" y="208" width="500" height="108" rx="8" style="fill:var(--paper-2,#efe9df);stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="40" y="230" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">3. Classify: the first one that answers wins</text><rect x="40" y="244" width="137" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="52" y="268" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">Custom rules</text><text x="52" y="284" style="fill:var(--muted,#6f6a63);font-size:11.5px">keywords you set</text><rect x="205" y="244" width="137" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="217" y="268" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">Gemini, if on</text><text x="217" y="284" style="fill:var(--muted,#6f6a63);font-size:11.5px">category + folder</text><rect x="370" y="244" width="137" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="382" y="268" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">File type</text><text x="382" y="284" style="fill:var(--muted,#6f6a63);font-size:11.5px">by extension</text><rect x="24" y="340" width="500" height="72" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="40" y="364" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">4. Plan the destination</text><text x="40" y="380" style="fill:var(--muted,#6f6a63);font-size:11.5px">Real Windows folders plus dates: Pictures › Photos › 2026 › 2026-11</text><text x="40" y="396" style="fill:var(--muted,#6f6a63);font-size:11.5px">Reuses look-alike folders; older copies go to Older versions</text><rect x="24" y="436" width="500" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="40" y="460" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">5. Preview or auto-tidy</text><text x="40" y="476" style="fill:var(--muted,#6f6a63);font-size:11.5px">The app shows each move and why; Organize or a timer applies it</text><rect x="24" y="516" width="500" height="56" rx="8" style="fill:var(--accent,#8b2432);fill-opacity:.1;stroke:var(--accent,#8b2432);stroke-width:2"/><text x="40" y="540" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">6. Move and log</text><text x="40" y="556" style="fill:var(--ink,#171717);font-size:11.5px">One JSON line per move in history.jsonl</text><rect x="560" y="420" width="176" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="572" y="444" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">Undo</text><text x="572" y="460" style="fill:var(--muted,#6f6a63);font-size:11.5px">any batch, one click</text><rect x="560" y="492" width="176" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="572" y="516" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">Find (Ctrl+K)</text><text x="572" y="532" style="fill:var(--muted,#6f6a63);font-size:11.5px">where a file is now</text><rect x="560" y="564" width="176" height="56" rx="8" style="fill:none;stroke:var(--muted,#6f6a63);stroke-opacity:.6;stroke-width:1.25"/><text x="572" y="588" style="fill:var(--ink,#171717);font-size:13px;font-weight:600">Insights</text><text x="572" y="604" style="fill:var(--muted,#6f6a63);font-size:11.5px">totals and charts</text></svg>
+  <figcaption>How a file moves through Tidy Days: six steps, with undo, Find and Insights all reading the same move log.</figcaption>
+</figure>
+
+<p><strong>Classification runs from cheapest to smartest.</strong> My own keyword rules go first; one of them sends anything that mentions "curriculum vitae" to Documents &rsaquo; Career &rsaquo; CVs. If no rule matches and Gemini is on, the model returns a category, a subfolder and a one-line reason, such as "Screenshot of a terminal window showing Python script execution logs". If neither applies, the file type decides.</p>
+
+<p><strong>Destinations are real Windows folders.</strong> Each category maps to a known folder plus optional date tokens, so a photo lands in Pictures &rsaquo; Photos &rsaquo; 2026 &rsaquo; 2026-11 according to the date its camera recorded. A file that's already in the right place is skipped, so nothing churns.</p>
+
+<p><strong>The log holds it all together.</strong> Each move is one line of JSON with its source, destination, category, classifier and reason. Undo, Find (<code>Ctrl+K</code>), Insights and the Activity page all read that one file. That's why undo can follow a file even after it has moved again.</p>
+
+<h2>From script to app in 89 days</h2>
+
+<p>The project spent ten weeks as an engine I ran on my own files every day, then one very busy week becoming a product.</p>
+
+<ul>
+  <li><strong>8 August:</strong> the first commit, about 2,000 lines. A preview-only command-line organizer with local rules, optional Gemini, Known Folder destinations and undo. Its first live run sorted 402 files.</li>
+  <li><strong>9 August:</strong> scan filters and reports on the command line: <code>--only-ext</code>, <code>--category</code>, <code>--limit</code>, <code>--stats</code> and <code>--json</code>.</li>
+  <li><strong>28 August (0.1.0):</strong> the first desktop window, with a preview table, undo and clickable notifications, released under the MIT licence.</li>
+  <li><strong>31 October (1.1.0):</strong> a six-page app with auto-tidy, open at sign-in, a right-click entry for folders and a proper Windows installer. This release alone listed 80 changes.</li>
+  <li><strong>3 November (1.2.0):</strong> one folder per topic. Look-alike folders are reused, and a new Folders page merges old twins.</li>
+  <li><strong>4 November (1.3.0):</strong> a frosted-glass look in light and dark, with motion that follows Windows' animation setting.</li>
+  <li><strong>4 November (1.4.0):</strong> a Storage page (beta) that scans drives for the biggest files, duplicates and old downloads, and clears what you pick to the Recycle Bin.</li>
+  <li><strong>5 November (2.0.0):</strong> older versions instead of numbered copies, Find, rules learned from corrections, a tray icon and AI-written names for vague files.</li>
+</ul>
+
+<p>I built 1.1.0 and 2.0.0 with Claude, Anthropic's AI model, as a pair programmer in <a href="https://claude.com/claude-code" target="_blank" rel="noopener">Claude Code</a>, and both commits credit it as co-author. Every numbered release was built, installed and running on my PC the day it shipped.</p>
+
+<h2>Six problems that shaped the product</h2>
+
+<p>None of these were on a plan. Each one showed up because the app was running on real files.</p>
+
+<h3>1. Day one swept up my Desktop shortcuts</h3>
+
+<p>The first live run moved 402 files, including 27 Desktop shortcuts and three <code>desktop.ini</code> files. One undo put all 30 back within minutes. Shortcuts and <code>.ini</code> files joined the ignore list, and undo has stayed one click away in every design since.</p>
+
+<h3>2. The AI kept inventing twin folders</h3>
+
+<p>Gemini suggests a subfolder for each file, and over time it made near-twins such as <em>Academic</em> and <em>Academics</em>. Since 1.2.0, the planner reuses an existing folder that means the same thing. Plurals, case, punctuation, filler words and one-letter typos count as the same, while <em>Contract</em> and <em>Contact</em> stay apart. Gemini is also shown which folders already exist, and the ten twin groups I had have since been merged.</p>
+
+<h3>3. Copies piled up as (1), (2), (3)</h3>
+
+<p>Since 2.0.0, a re-downloaded document takes the plain name, and the older one moves into an <em>Older versions</em> folder, stamped with when it last changed. Photos, music, video and generic names still get a number, because a repeated name there usually means a different file. The 17 old pile-ups it found were listed for me to stack, not stacked behind my back.</p>
+
+<h3>4. Running all day without being seen</h3>
+
+<p>Always-on sorting first ran as a scheduled task at sign-in. It opened a black console window and fought the app for the same files. Now the installed app is the only sorter. It starts in the notification area, keeps tidying when its window is closed, and lets the installer close it cleanly through Windows' <a href="https://learn.microsoft.com/en-us/windows/win32/rstmgr/restart-manager-portal" target="_blank" rel="noopener">Restart Manager</a>. An upgrade over a running copy took nine seconds.</p>
+
+<h3>5. A glass interface that took a second to redraw</h3>
+
+<p>The 1.3.0 restyle drew panels and buttons from rounded, semi-transparent images. <a href="https://docs.python.org/3/library/tkinter.html" target="_blank" rel="noopener">Tkinter</a> tiled and blended them pixel by pixel, so each widget took 0.4 to 1.1 seconds to redraw. Making the images opaque and stretching their centres fixed it. An earlier fix cut start-up from 4.4 to 1.5 seconds, once symbols stopped sending Tk on a hunt for a fallback font.</p>
+
+<h3>6. A drive scan that must never offer the wrong file</h3>
+
+<p>The first full scan of my C: drive offered git worktrees, build outputs and app caches as "duplicates". That is exactly the mistake a clean-up tool cannot make. The guard now locks any folder holding <code>.git</code>, every dot-folder in the user profile, AppData and program files, and it never hashes executables. That also cut hashing from about 265 seconds to three. Reading folders on eight threads brought a scan of 1.7 million entries down from 320 seconds to between 80 and 115.</p>
+
+<p>Every clean-up goes to the Recycle Bin through the <a href="https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shfileoperationw" target="_blank" rel="noopener">Windows shell</a>, and each file is checked again just before it goes.</p>
+
+<h2>What three months of daily use shows</h2>
+
+<p>Tidy Days sorted 1,332 of my files into 271 folders between 8 August and 5 November. After day one, only 2 of the 930 files it sorted needed undoing.</p>
+
+<figure>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 356" role="img" aria-label="After a 417-file first week, Tidy Days settled into 40 to 115 files a week" style="width:100%;height:auto;display:block;font-family:var(--sans,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif)"><title>After a 417-file first week, Tidy Days settled into 40 to 115 files a week</title><text x="40" y="30" style="fill:var(--ink,#171717);font-size:15px;font-weight:600">After a 417-file first week, Tidy Days settled into 40 to 115 files a week</text><text x="40" y="50" style="fill:var(--muted,#6f6a63);font-size:11.5px">Files moved per week, weeks starting Monday · 1,332 files in all</text><rect x="49.4" y="100.0" width="30.8" height="200.0" rx="2" style="fill:var(--muted,#6f6a63);fill-opacity:.45"><title>Week of 3 Aug: 417 files</title></rect><text x="64.9" y="94" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">417</text><text x="64.9" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">3 Aug</text><rect x="99.2" y="263.1" width="30.8" height="36.9" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 10 Aug: 77 files</title></rect><text x="114.6" y="257.1" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">77</text><text x="114.6" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">10 Aug</text><rect x="148.9" y="267.9" width="30.8" height="32.1" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 17 Aug: 67 files</title></rect><text x="164.3" y="261.9" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">67</text><text x="164.3" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">17 Aug</text><rect x="198.6" y="244.8" width="30.8" height="55.2" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 24 Aug: 115 files</title></rect><text x="214" y="238.8" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">115</text><text x="214" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">24 Aug</text><rect x="248.3" y="275.1" width="30.8" height="24.9" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 31 Aug: 52 files</title></rect><text x="263.7" y="269.1" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">52</text><text x="263.7" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">31 Aug</text><rect x="298.0" y="257.3" width="30.8" height="42.7" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 7 Sep: 89 files</title></rect><text x="313.4" y="251.3" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">89</text><text x="313.4" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">7 Sep</text><rect x="347.7" y="279.4" width="30.8" height="20.6" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 14 Sep: 43 files</title></rect><text x="363.1" y="273.4" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">43</text><text x="363.1" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">14 Sep</text><rect x="397.4" y="255.4" width="30.8" height="44.6" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 21 Sep: 93 files</title></rect><text x="412.9" y="249.4" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">93</text><text x="412.9" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">21 Sep</text><rect x="447.2" y="280.8" width="30.8" height="19.2" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 28 Sep: 40 files</title></rect><text x="462.6" y="274.8" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">40</text><text x="462.6" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">28 Sep</text><rect x="496.9" y="256.4" width="30.8" height="43.6" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 5 Oct: 91 files</title></rect><text x="512.3" y="250.4" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">91</text><text x="512.3" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">5 Oct</text><rect x="546.6" y="275.1" width="30.8" height="24.9" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 12 Oct: 52 files</title></rect><text x="562" y="269.1" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">52</text><text x="562" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">12 Oct</text><rect x="596.3" y="274.1" width="30.8" height="25.9" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 19 Oct: 54 files</title></rect><text x="611.7" y="268.1" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">54</text><text x="611.7" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">19 Oct</text><rect x="646.0" y="260.7" width="30.8" height="39.3" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:1"><title>Week of 26 Oct: 82 files</title></rect><text x="661.4" y="254.7" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">82</text><text x="661.4" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">26 Oct</text><rect x="695.7" y="271.2" width="30.8" height="28.8" rx="2" style="fill:var(--accent,#8b2432);fill-opacity:.4"><title>Week of 2 Nov: 60 files (to 5 Nov)</title></rect><text x="711.1" y="265.2" text-anchor="middle" style="fill:var(--ink,#171717);font-size:11.5px">60</text><text x="711.1" y="318" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">2 Nov</text><line x1="40" x2="736" y1="300" y2="300" style="stroke:var(--muted,#6f6a63);stroke-opacity:.8"/><text x="90.3" y="112" style="fill:var(--muted,#6f6a63);font-size:11.5px">first run cleared the backlog</text><text x="711.1" y="334" text-anchor="middle" style="fill:var(--muted,#6f6a63);font-size:11.5px">to 5 Nov</text></svg>
+  <figcaption>Files moved per week, from the app's own move log, 8 August to 5 November 2026. The last week is partial.</figcaption>
+</figure>
+
+<p>The weekly rate held steady through the October releases, because new files were already being sorted as they arrived: first by a command-line watcher, later by the app.</p>
+
+<ul>
+  <li><strong>It became a background habit.</strong> After the day-one backlog, 481 of 536 batches held a single file, because auto-tidy picked files up as they arrived. Files were sorted on 77 different days.</li>
+  <li><strong>The AI did most of the judging.</strong> Of the 930 files sorted after day one, Gemini placed 760 (82%). File type placed 120, my own rules 46 and folder merges 4.</li>
+  <li><strong>Undo was rarely needed.</strong> 32 of 1,332 moves were undone (2.4%), and 30 of those were the day-one Desktop shortcuts.</li>
+  <li><strong>Disk space came back.</strong> The Storage page sent 12 files, 1.3 GB in all, to the Recycle Bin: seven duplicate copies and five big files.</li>
+  <li><strong>It stayed light.</strong> Start-up fell from 4.4 to 1.5 seconds. Background motion uses about 1.6% of one CPU core while the window is in front, and nothing at all when it's minimized.</li>
+</ul>
+
+<h2>Five lessons I'm taking forward</h2>
+
+<ol>
+  <li><strong>Undo is what makes automation trustworthy.</strong> The day-one shortcut mistake cost minutes, not an afternoon, because every move was logged. Every bulk action since, from folder merges to stacking copies, was built as one undoable batch.</li>
+  <li><strong>Give the AI context, and keep the final say local.</strong> Gemini made twin folders until it was shown the folders that already existed. Now a local matching check decides before any new folder is made.</li>
+  <li><strong>Put safety rules in the engine, not the screen.</strong> The Storage guard sits below the interface, so no page or command can offer a locked file. A filter on one page would have been one bug away from recycling a project folder.</li>
+  <li><strong>Measure on the real machine.</strong> Slow redraws, font lookups and long scans only showed up on a 150%-scaled screen and a drive with 1.7 million entries. Each fix started with a timing, not a guess.</li>
+  <li><strong>Done means installed.</strong> Every numbered release was running on a real PC the day it shipped, so the feedback came from daily use rather than demos.</li>
+</ol>
+
+<h2>The toolkit</h2>
+
+<ul>
+  <li><a href="https://docs.python.org/3/library/tkinter.html" target="_blank" rel="noopener">Python and Tkinter</a> for the engine and the interface, with Pillow for the glass effects.</li>
+  <li>The <a href="https://ai.google.dev/gemini-api/docs" target="_blank" rel="noopener">Gemini API</a> (gemini-3.6-flash) for files that local rules can't place.</li>
+  <li>The <a href="https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath" target="_blank" rel="noopener">Known Folder API</a> for finding the real Windows folders.</li>
+  <li><a href="https://pyinstaller.org/en/stable/" target="_blank" rel="noopener">PyInstaller</a> and <a href="https://jrsoftware.org/isinfo.php" target="_blank" rel="noopener">Inno Setup</a> for the Windows installer.</li>
+  <li><a href="https://claude.com/claude-code" target="_blank" rel="noopener">Claude Code</a> as a pair programmer on the bigger releases.</li>
+</ul>
+
+<h2>Try it yourself</h2>
+
+<p>Tidy Days runs on Windows 10 and 11. The installer bundles Python, so there is nothing else to set up, and upgrades keep your settings and history. The <a href="https://github.com/pwavwef-web/smart-file-organizer" target="_blank" rel="noopener">source code is on GitHub</a> under the MIT licence, command-line version included. The Storage page is still in beta.</p>
+
+<p>If your Downloads folder looks the way mine used to, start with a preview and see what it would do. And if it gets something wrong, tell me in the comments. Every fix in this post started with a file it got wrong.</p>
