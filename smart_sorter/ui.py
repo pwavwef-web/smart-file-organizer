@@ -44,7 +44,7 @@ from .schedule import (
     parse_moment,
     parse_times,
 )
-from .tray import SEPARATOR, SESSION_END, MenuItem, TrayIcon
+from .tray import SEPARATOR, SESSION_END, TRAY_READY, MenuItem, TrayIcon
 from .ui_dialogs import BatchDialog, CategoryDialog, RuleDialog, ShortcutsDialog
 from .ui_find import FindDialog
 from .ui_glass import mix, style_window
@@ -269,6 +269,7 @@ class SmartSorterApp(StoragePage):
         self.tray: TrayIcon | None = None
         self.tray_job: str | None = None
         self.tray_menu_state: tuple[object, ...] = ()
+        self.hide_when_tray_ready = False  # minimized only because the tray icon wasn't showing yet
         self.find_dialog: FindDialog | None = None
         self.find_cache: tuple[tuple[int, int], list[locate.Trail]] | None = None
         self.copy_stacks: list[CopyStack] = []
@@ -339,7 +340,7 @@ class SmartSorterApp(StoragePage):
             self.root.after(700, lambda: self._show_notice(notice, background=background))
         if background:
             # Signed in to Windows: wait quietly in the notification area (or the taskbar).
-            self.root.after(50, self.root.withdraw if self.tray is not None else self.root.iconify)
+            self.root.after(50, self._hide_at_sign_in)
         elif self.motion.enabled:
             self.root.attributes("-alpha", 0.0)  # fade in once the first frame is painted
             self.fade_job = self.root.after(40, lambda: self.motion.tween(
@@ -3279,9 +3280,13 @@ class SmartSorterApp(StoragePage):
         else:
             checks.append(("good", f"Scheduled tidy is on — next {next_tidy}") if next_tidy else
                           ("off", "Scheduled tidy is off"))
-        if self.tray is not None:
+        if self.tray is not None and self.tray.available:
             checks.append(("good", "In the notification area — closing the window keeps it running"
                            if self.ui_state.close_to_tray else "In the notification area"))
+        elif self.tray is not None:
+            checks.append(("warn", "Waiting for the taskbar to show the tray icon — closing the window "
+                                   "minimizes it meanwhile" if self.ui_state.close_to_tray else
+                           "Waiting for the taskbar to show the tray icon"))
         startup = winshell.startup_enabled()
         self.startup_var.set(startup)
         checks.append(("good" if startup else "off", "Opens at sign-in" if startup else "Doesn't open at sign-in"))
@@ -3462,16 +3467,30 @@ class SmartSorterApp(StoragePage):
 
     def close(self) -> None:
         """The window's close button: carry on in the notification area when there is one."""
-        if (self.tray is not None and self.tray.available and self.ui_state.close_to_tray
+        if (self.tray is not None and self.tray.running and self.ui_state.close_to_tray
                 and not self.session_ending):
             self.hide_to_tray()
             return
         self.quit_app()
 
+    def _hide_at_sign_in(self) -> None:
+        if self.tray is not None and self.tray.available:
+            self.root.withdraw()
+        else:
+            self.root.iconify()
+            self.hide_when_tray_ready = self.tray is not None
+
     def hide_to_tray(self) -> None:
         self._save_ui_state()
         self.toast.hide(animate=False)
         self._close_find()
+        if self.tray is None or not self.tray.available:
+            # Just after sign-in the taskbar may not take the icon yet. Keep sorting from the
+            # taskbar meanwhile, and move into the notification area once the icon shows.
+            self.hide_when_tray_ready = True
+            self.root.iconify()
+            return
+        self.hide_when_tray_ready = False
         self.root.withdraw()
         if not self.ui_state.tray_hint_shown:
             self.ui_state.tray_hint_shown = True
@@ -3491,7 +3510,7 @@ class SmartSorterApp(StoragePage):
             return
         if self.auto_tidy is not None and self.auto_tidy.running:
             tip = ("Tip: close the window instead — the app keeps sorting from the notification area."
-                   if self.tray is not None and self.tray.available else "Tip: minimize instead to keep it sorting.")
+                   if self.tray is not None and self.tray.running else "Tip: minimize instead to keep it sorting.")
             if confirm and not self.session_ending and not messagebox.askyesno(
                     "Quit and stop auto-tidy?", f"Auto-tidy stops while the app is closed. Quit anyway?\n\n{tip}"):
                 return
@@ -3512,9 +3531,12 @@ class SmartSorterApp(StoragePage):
         icon_path = Path(__file__).parent / "assets" / "organizer.ico"
         tray = TrayIcon(icon_path, "Smart File Organizer")
         if tray.start():
+            # Kept even while the icon is still waiting for the taskbar (it keeps trying).
             self.tray = tray
             self._sync_tray()
             self.tray_job = self.root.after(150, self._poll_tray)
+        else:
+            log.warning("No notification area: closing the window will quit the app")
 
     def _sync_tray(self) -> None:
         """Keep the tray's tooltip and menu in step with auto-tidy."""
@@ -3552,6 +3574,11 @@ class SmartSorterApp(StoragePage):
         ])
 
     def _poll_tray(self) -> None:
+        if self.tray_job:  # called directly while a poll is waiting: keep a single chain of polls
+            try:
+                self.root.after_cancel(self.tray_job)
+            except tk.TclError:
+                pass
         self.tray_job = None
         tray = self.tray
         if tray is None or self.closing:
@@ -3566,6 +3593,14 @@ class SmartSorterApp(StoragePage):
                 self.tray_job = self.root.after(150, self._poll_tray)
 
     def _tray_command(self, command: str) -> None:
+        if command == TRAY_READY:
+            # The icon showed after the taskbar finished starting: go where the person expects.
+            waiting, self.hide_when_tray_ready = self.hide_when_tray_ready, False
+            if waiting and not self.closing and self.root.state() == "iconic":
+                self.hide_to_tray()
+            if self.current_page == "about":
+                self._refresh_about()
+            return
         if command == SESSION_END:
             # Sign-out or an upgrade: save and close without asking anything.
             if not self.closing:

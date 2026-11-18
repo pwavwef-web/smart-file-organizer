@@ -13,7 +13,7 @@ A Windows-friendly Python organizer that previews every decision before moving a
 
 ### Windows desktop app
 
-Run `release/SmartFileOrganizer-Setup-2.2.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+Run `release/SmartFileOrganizer-Setup-2.2.1.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
 
 New in 2.1 — a much bigger **Storage** page:
 
@@ -65,7 +65,7 @@ Import preserves absolute destination paths and the original history file, so de
 Each installer has a `.sha256` file beside it. To check a download is intact, compare it with:
 
 ```powershell
-(Get-FileHash .\release\SmartFileOrganizer-Setup-2.2.0.exe -Algorithm SHA256).Hash
+(Get-FileHash .\release\SmartFileOrganizer-Setup-2.2.1.exe -Algorithm SHA256).Hash
 ```
 
 To rebuild on Windows, create `.venv`, install `requirements-build.txt`, install [Inno Setup](https://jrsoftware.org/isdl.php), then run the script below. It finds `ISCC.exe` in `.tools\InnoSetup` or the usual install folders; pass `-InnoCompiler 'C:\path\to\ISCC.exe'` otherwise. The version comes from `smart_sorter/__init__.py`.

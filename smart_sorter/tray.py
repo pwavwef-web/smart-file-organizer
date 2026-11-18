@@ -3,9 +3,14 @@
 The icon lives on its own thread with its own hidden window and message
 loop, so it never touches Tk. Menu choices and clicks are handed over as
 command names through a queue that the app polls on its own thread.
+
+Right after sign-in the taskbar may not be ready to take an icon. Adding it
+then fails, so the icon keeps trying (sooner at first, then every 30 s)
+and tells the app with ``TRAY_READY`` once it shows.
 """
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import threading
@@ -32,6 +37,10 @@ TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY, TPM_BOTTOMALIGN = 0x2, 0x100, 0x80
 IMAGE_ICON, LR_LOADFROMFILE, LR_DEFAULTSIZE = 1, 0x10, 0x40
 SM_CXSMICON, SM_CYSMICON = 49, 50
 IDI_APPLICATION = 32512
+WM_TIMER = 0x0113
+RETRY_TIMER = 1
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -48,13 +57,18 @@ SEPARATOR = MenuItem()
 
 
 SESSION_END = "session-end"
+TRAY_READY = "tray-ready"
 
 
 class TrayIcon:
     """``commands`` receives names such as "open" or "quit" when the person
     clicks the icon (``click_command``) or picks a menu item, and
     ``SESSION_END`` when Windows (sign-out, or setup upgrading the app) asks
-    the app to close."""
+    the app to close, and ``TRAY_READY`` when the icon shows after its first
+    try failed (or after Explorer restarted)."""
+
+    retry_first_ms = 1000  # waits between tries to add the icon: 1 s, 2 s, 4 s … up to 30 s
+    retry_max_ms = 30_000
 
     def __init__(self, icon_path: Path | None, tooltip: str, *, click_command: str = "open") -> None:
         self.icon_path = icon_path
@@ -67,17 +81,27 @@ class TrayIcon:
         self._thread: threading.Thread | None = None
         self._hwnd = 0
         self._stopping = False
-        self.available = False
+        self.available = False  # the icon is showing in the notification area
+        self.tries = 0
 
     # ---------------------------------------------------------------- public
     def start(self, timeout: float = 3.0) -> bool:
-        """Show the icon. Returns False where there is no notification area."""
+        """Show the icon, or keep trying until the taskbar can take it.
+
+        Returns True when the icon is showing or still trying (``available``
+        says which), and False where there is no notification area at all.
+        """
         if os.name != "nt":
             return False
         self._thread = threading.Thread(target=self._run, name="tray-icon", daemon=True)
         self._thread.start()
         self._ready.wait(timeout)
-        return self.available
+        return self.running
+
+    @property
+    def running(self) -> bool:
+        """The icon is showing, or will show once the taskbar is ready."""
+        return self._thread is not None and self._thread.is_alive() and not self._stopping
 
     def stop(self, timeout: float = 2.0) -> None:
         """Remove the icon and end its thread."""
@@ -110,8 +134,9 @@ class TrayIcon:
         try:
             self._loop()
         except Exception:
-            self.available = False
+            log.exception("The tray icon stopped")
         finally:
+            self.available = False
             self._hwnd = 0
             self._ready.set()
 
@@ -179,6 +204,9 @@ class TrayIcon:
         user32.DestroyIcon.argtypes = [wintypes.HICON]
         user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
         user32.RegisterWindowMessageW.restype = wintypes.UINT
+        user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
         shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
         shell32.Shell_NotifyIconW.restype = wintypes.BOOL
         kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
@@ -208,7 +236,31 @@ class TrayIcon:
 
         def add_icon() -> bool:
             data = notify_data(NIF_MESSAGE | NIF_ICON | NIF_TIP)
-            return bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)))
+            self.tries += 1
+            if self._shell_add(shell32, data):
+                return True
+            # A busy taskbar can time out yet still add the icon; then it only needs updating.
+            return bool(shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data)))
+
+        delay = [self.retry_first_ms]
+
+        def try_add(hwnd: int) -> None:
+            """Add the icon, or try again later; tell the app when it shows after a failed try."""
+            user32.KillTimer(hwnd, RETRY_TIMER)
+            first = self.tries == 0
+            if add_icon():
+                self.available = True
+                delay[0] = self.retry_first_ms
+                if not first:
+                    log.info("Tray icon added (try %d)", self.tries)
+                    self.commands.put(TRAY_READY)
+                return
+            self.available = False
+            if delay[0] == self.retry_first_ms:  # once per run of failures, not every try
+                log.warning("The taskbar isn't ready for the tray icon yet; trying again in %d s",
+                            delay[0] // 1000 or 1)
+            user32.SetTimer(hwnd, RETRY_TIMER, delay[0], None)
+            delay[0] = min(delay[0] * 2, self.retry_max_ms)
 
         def show_menu(hwnd: int) -> None:
             with self._lock:
@@ -248,8 +300,12 @@ class TrayIcon:
                 data = notify_data(NIF_TIP)
                 shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data))
                 return 0
+            if message == WM_TIMER and wparam == RETRY_TIMER:
+                try_add(hwnd)
+                return 0
             if message == taskbar_created and taskbar_created:
-                add_icon()  # Explorer restarted; put the icon back
+                self.tries = max(self.tries, 1)  # Explorer restarted: put the icon back, and say so
+                try_add(hwnd)
                 return 0
             if message == WM_QUERYENDSESSION:
                 self.commands.put(SESSION_END)
@@ -264,6 +320,7 @@ class TrayIcon:
                 user32.DestroyWindow(hwnd)
                 return 0
             if message == WM_DESTROY:
+                user32.KillTimer(hwnd, RETRY_TIMER)
                 data = notify_data(0)
                 shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(data))
                 user32.PostQuitMessage(0)
@@ -283,10 +340,8 @@ class TrayIcon:
                                             None, None, instance, None) or 0
         if not self._hwnd:
             return
-        self.available = add_icon()
+        try_add(self._hwnd)  # if the taskbar isn't ready, keep the window and try again on a timer
         self._ready.set()
-        if not self.available:
-            user32.DestroyWindow(self._hwnd)
         message = MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(message))
@@ -295,3 +350,10 @@ class TrayIcon:
             user32.DestroyIcon(icon)
         user32.UnregisterClassW(class_name, instance)
         del procedure
+
+    @staticmethod
+    def _shell_add(shell32: object, data: object) -> bool:
+        """One NIM_ADD call (its own method so tests can stand in for a taskbar that isn't ready)."""
+        import ctypes
+
+        return bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(data)))

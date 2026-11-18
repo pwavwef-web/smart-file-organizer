@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.1 — 18 Nov 2026
+
+1. **The tray icon no longer goes missing after a restart.** When the app opens at sign-in before the taskbar is ready, Windows can turn the icon away. 2.2.0 then gave up for the whole session, so closing the window offered to quit and stop auto-tidy. Now the icon keeps trying (after 1 s, 2 s, 4 s and so on, then every 30 s) and shows up as soon as the taskbar is ready.
+2. Until the icon shows, closing the window minimizes it to the taskbar so auto-tidy keeps sorting. A window that opened at sign-in, or that you closed in the meantime, moves into the notification area once the icon appears. A window you opened again in the meantime stays open.
+3. The About health check says when the app is still waiting for the taskbar, and the app log notes when the icon was turned away and when it was added.
+
 ## 2.2.0 — 9 Nov 2026
 
 **Scheduled tidy.** Your inbox folders can now be sorted at set times, so files stay where they are while you're using them.

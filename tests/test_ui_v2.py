@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from smart_sorter import config_store, locate, versions
 from smart_sorter.config import load_settings
+from smart_sorter.tray import TrayIcon
 from smart_sorter.ui import SmartSorterApp
 from smart_sorter.ui_state import load_state, state_path
 
@@ -347,6 +348,76 @@ class TrayTests(AppTestCase):
         self.app._tray_command("auto")
         self.assertIsNone(self.app.auto_tidy)
         self.assertFalse(load_state(state_path(self.config)).auto_tidy)
+
+
+class SlowTaskbarTests(AppTestCase):
+    """Right after sign-in the taskbar can refuse the icon for a while. On 18 Nov 2026 one
+    refusal left the app without a tray until it was restarted, so closing it offered to quit."""
+    tray = True
+
+    def setUp(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows notification area")
+        self.taskbar_ready = False
+        real_add = TrayIcon._shell_add
+
+        def add(shell32: object, data: object) -> bool:
+            return real_add(shell32, data) if self.taskbar_ready else False
+
+        for patcher in (patch.object(TrayIcon, "_shell_add", side_effect=add),
+                        patch.object(TrayIcon, "retry_first_ms", 40), patch.object(TrayIcon, "retry_max_ms", 160),
+                        patch("smart_sorter.ui.notifier.notify")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def pump_until(self, done) -> None:
+        deadline = time.monotonic() + 5
+        while not done() and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(0.02)
+        self.assertTrue(done())
+
+    def test_closing_waits_on_the_taskbar_then_moves_to_the_tray(self) -> None:
+        self.assertIsNotNone(self.app.tray)
+        self.assertTrue(self.app.tray.running)
+        self.assertFalse(self.app.tray.available)
+        self.root.deiconify()
+        with patch("smart_sorter.ui.messagebox.askyesno", side_effect=AssertionError("asked to quit")):
+            self.app.close()
+        self.root.update()
+        self.assertEqual(self.root.state(), "iconic")  # still running, from the taskbar
+
+        self.taskbar_ready = True
+        self.pump_until(lambda: self.root.state() == "withdrawn")
+        self.assertTrue(self.app.tray.available)
+        self.assertGreater(self.app.tray.tries, 1)
+        self.assertFalse(self.app.hide_when_tray_ready)
+
+        self.app.tray.commands.put("open")
+        self.app._poll_tray()
+        self.assertEqual(self.root.state(), "normal")
+
+    def test_sign_in_start_moves_to_the_tray_once_the_icon_shows(self) -> None:
+        self.root.deiconify()
+        self.app._hide_at_sign_in()
+        self.root.update()
+        self.assertEqual(self.root.state(), "iconic")
+        self.taskbar_ready = True
+        self.pump_until(lambda: self.root.state() == "withdrawn")
+
+    def test_a_window_opened_meanwhile_stays_open(self) -> None:
+        self.root.deiconify()
+        self.app.close()
+        self.root.update()
+        self.app._bring_to_front()
+        self.root.update()
+        self.taskbar_ready = True
+        self.pump_until(lambda: self.app.tray.available)
+        self.root.update()
+        self.root.after(300)
+        self.root.update()
+        self.assertEqual(self.root.state(), "normal")
 
 
 if __name__ == "__main__":
