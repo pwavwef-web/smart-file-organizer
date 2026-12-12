@@ -196,7 +196,10 @@ class Organizer:
                     continue
                 if _is_below(path, self.settings.library_root):
                     continue
-                if now - path.stat().st_mtime < minimum_age:
+                # No minimum age means every file counts: a file written this instant can read a hair
+                # newer than "now" (same clock tick, float rounding), and one from a PC with a fast
+                # clock can be dated ahead. Neither may be skipped when no age was asked for.
+                if minimum_age > 0 and now - path.stat().st_mtime < minimum_age:
                     continue
                 files.append(path.resolve())
             except OSError:

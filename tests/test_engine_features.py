@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -545,6 +547,16 @@ class WatcherTests(_TempTree):
         note = self._make("brand-new.txt")
         self.assertIsNone(tidy.run_once().batch_id)
         self.assertTrue(note.exists())
+
+    def test_no_minimum_age_takes_files_dated_a_moment_ahead(self) -> None:
+        # Same clock tick and float rounding can put a brand-new file a hair "after now"; a PC with a
+        # fast clock can date one seconds ahead. With no minimum age, neither may be skipped.
+        ahead = self._make("from the future.txt")
+        later = time.time() + 5
+        os.utime(ahead, (later, later))
+        organizer = Organizer(self._tidy_settings())
+        self.assertEqual(organizer.discover(self.inbox, recursive=False, minimum_age=0), [ahead.resolve()])
+        self.assertEqual(organizer.discover(self.inbox, recursive=False, minimum_age=60), [])
 
     def test_run_once_retries_a_locked_file_next_round(self) -> None:
         tidy = AutoTidy(self._tidy_settings(), lambda result: None)
