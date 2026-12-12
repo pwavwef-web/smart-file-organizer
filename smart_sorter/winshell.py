@@ -1,11 +1,13 @@
 """Thin Windows integration: Explorer, sign-in startup, single instance."""
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 
@@ -13,6 +15,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "SmartFileOrganizer"
 MUTEX_NAME = "Local\\SmartFileOrganizer.SingleInstance"
 _ERROR_ALREADY_EXISTS = 183
+_HANDOFF_SEQUENCE = itertools.count()
 
 
 def nearest_existing(path: Path) -> Path:
@@ -104,7 +107,11 @@ def write_handoff(directory: Path, payload: dict[str, object]) -> Path:
     of the second one replacing the first.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"handoff-{time.time_ns():020d}-{os.getpid()}.json"
+    # Time first so the queue reads oldest first. The clock can stand still between two quick
+    # requests (it ticks every ~15 ms on some Pythons), so a per-process sequence number keeps
+    # their order and a random tail keeps every name unique, even across processes.
+    name = f"handoff-{time.time_ns():020d}-{next(_HANDOFF_SEQUENCE):06d}-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
+    target = directory / name
     temp = target.with_name(target.name + ".tmp")
     temp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(temp, target)

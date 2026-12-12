@@ -337,6 +337,13 @@ class DesktopEntryTests(_Files):
             self.assertEqual(desktop.run_explorer_verb("preview", [], embedding=False, directory=self.base), 0)
         instance.assert_not_called()
 
+    def test_quick_handoffs_never_replace_each_other(self) -> None:
+        state = self.base / "state"
+        with patch("smart_sorter.winshell.time.time_ns", return_value=1_800_000_000_000_000_000):  # a clock that stood still
+            for number in range(5):
+                write_handoff(state, {"n": number})
+        self.assertEqual([take_handoff(state) for _ in range(6)], [{"n": n} for n in range(5)] + [None])
+
     def test_handoffs_queue_up_in_order(self) -> None:
         state = self.base / "state"
         write_handoff(state, {"n": 1})
