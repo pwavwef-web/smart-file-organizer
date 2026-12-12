@@ -28,6 +28,8 @@
     "suggest_subfolder": true,
     "max_file_bytes": 12000000
   },
+  "ai_provider": "gemini",
+  "claude": {"model": "claude-opus-5-5", "effort": "low"},
   "notifications": {
     "enabled": false,
     "max_files": 5

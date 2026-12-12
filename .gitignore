@@ -1,5 +1,12 @@
 # Local configuration and secrets
 config.json
+config.json.bak
+ui-state.json
+handoff.json
+storage-state.json
+google-drive.bin
+*.sqlite3
+*.sqlite3-*
 .env
 .env.*
 *.pem
@@ -22,6 +29,11 @@ __pycache__/
 .ruff_cache/
 .venv/
 venv/
+build/
+dist/
+release/
+*.spec
+.tools/
 
 # Local tool settings
 .claude/

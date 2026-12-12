@@ -11,6 +11,8 @@ class Classification:
     confidence: float
     reason: str
     source: str
+    # A short description for a generic file name ("API usage quotas"), or "".
+    title: str = ""
 
 
 @dataclass(frozen=True)
@@ -19,3 +21,6 @@ class PlannedMove:
     destination: Path
     classification: Classification
     note: str = ""
+    # An older version sitting at ``destination`` that steps aside into
+    # "Older versions" just before this file takes its name.
+    displace: Path | None = None

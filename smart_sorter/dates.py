@@ -62,8 +62,10 @@ def _exif_capture_datetime(path: Path) -> datetime | None:
                 if marker[1] in (0xD9, 0xDA):  # end of image / start of scan
                     return None
                 (seg_len,) = struct.unpack(">H", handle.read(2))
+                if seg_len < 2:  # a damaged header: lengths include their own two bytes
+                    return None
                 handle.seek(seg_len - 2, 1)
-    except (OSError, struct.error):
+    except (OSError, struct.error, ValueError):  # ValueError: an APP1 length below 2
         return None
 
     if not segment.startswith(b"Exif\x00\x00"):
@@ -99,7 +101,10 @@ def capture_datetime(path: Path) -> datetime:
     """
     suffix = path.suffix.casefold()
     if suffix in _EXIF_IMAGE_SUFFIXES:
-        taken = _exif_capture_datetime(path)
+        try:
+            taken = _exif_capture_datetime(path)
+        except Exception:  # photo headers come from anywhere; a broken one just has no date
+            taken = None
         if taken is not None:
             return taken
     try:
