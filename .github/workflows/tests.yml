@@ -27,6 +27,15 @@ jobs:
           cache-dependency-path: requirements-build.txt
       - name: Install dependencies
         run: python -m pip install -r requirements-build.txt
+      - name: Use the long form of the temp folder
+        # The runner's TEMP is an 8.3 short path (C:\Users\RUNNER~1\...). The app resolves paths to
+        # their long form (runneradmin), so tests that compare them would see two spellings of one folder.
+        shell: pwsh
+        run: |
+          $long = python -c "import os, tempfile; print(os.path.realpath(tempfile.gettempdir()))"
+          Write-Host "Temp folder: $long"
+          "TEMP=$long" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$long" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Byte-compile every module
         run: python -m compileall -q smart_sorter tests packaging
       - name: Run tests
