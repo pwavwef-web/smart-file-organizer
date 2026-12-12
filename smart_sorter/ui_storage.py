@@ -135,6 +135,13 @@ class StoragePage(CleanupPanel, CloudPanel):
         self.storage_buttons: list[ttk.Button] = []  # need a finished scan
         self.storage_hints: dict[str, str] = {}
         self.storage_previews: list[Any] = []
+        # Tick boxes: in these tables a row's box shows whether it's selected, so several can be picked.
+        self.storage_tick_tabs: tuple[str, ...] = ()
+        self.storage_tick_column: dict[str, bool] = {}  # True: the whole first column is the box
+        self.storage_tickable: dict[str, set[str]] = {}
+        self.storage_ticked: dict[str, set[str]] = {}
+        self.storage_tick_groups: dict[str, tuple[str, ...]] = {}
+        self.storage_picked: dict[str, str] = {}
         # Seams the tests replace so they never touch real drives or the real Recycle Bin.
         self.list_drives: Callable[[], list[storage.Drive]] = storage.list_drives
         self.guard_factory: Callable[[Any], storage.Guard] = (
@@ -280,7 +287,8 @@ class StoragePage(CleanupPanel, CloudPanel):
 
         file_columns = (("size", "Size", 84, False, "e"), ("modified", "Changed", 130, False, "w"),
                         ("folder", "Folder", 300, True, "w"), ("note", "", 170, False, "w"))
-        self.storage_table("biggest", (("name", "File", 240, False, "w"), *file_columns), tree_column=None)
+        self.storage_table("biggest", (("name", "File", 240, False, "w"), *file_columns), tree_column=None,
+                           checks=True)
         self.storage_table("duplicates", (("size", "Size", 84, False, "e"), ("modified", "Changed", 130, False, "w"),
                                           ("folder", "Folder", 260, True, "w"),
                                           ("action", "What happens", 200, False, "w")),
@@ -288,9 +296,10 @@ class StoragePage(CleanupPanel, CloudPanel):
         self.storage_table("old", (("name", "File", 240, False, "w"), ("size", "Size", 84, False, "e"),
                                    ("modified", "Last touched", 110, False, "w"),
                                    ("folder", "Folder", 300, True, "w"), ("note", "", 150, False, "w")),
-                           tree_column=None)
+                           tree_column=None, checks=True)
         for tab in ("biggest", "duplicates", "old"):
-            self.storage_trees[tab].bind("<Double-1>", lambda event, name=tab: self._storage_reveal(name))
+            self.storage_trees[tab].bind("<Double-1>", lambda event, name=tab: (
+                self._tick_double(event, name) or self._storage_reveal(name)))
             self.storage_trees[tab].bind("<Return>", lambda event, name=tab: self._storage_reveal(name))
         self.storage_trees["duplicates"].bind("<<TreeviewSelect>>", lambda event: self._storage_preview(), add="+")
         # Similar photos: the selected photo beside the one being kept.
@@ -354,15 +363,20 @@ class StoragePage(CleanupPanel, CloudPanel):
         return frame
 
     def storage_table(self, tab: str, columns: tuple[tuple[str, str, int, bool, str], ...], *,
-                      tree_column: tuple[str, int] | None, select: str = "extended") -> ttk.Treeview:
+                      tree_column: tuple[str, int] | None, select: str = "extended",
+                      checks: bool = False) -> ttk.Treeview:
+        """A table on the Storage page. ``checks`` gives it a first column of tick boxes."""
         px = self.px  # type: ignore[attr-defined]
         view = ttk.Frame(self.storage_body, style="Card.TFrame")
         view.columnconfigure(0, weight=1)
         view.rowconfigure(0, weight=1)
         self.storage_views[tab] = view
-        tree = ttk.Treeview(view, columns=[key for key, *_ in columns],
-                            show="tree headings" if tree_column else "headings", selectmode=select, height=4)
-        if tree_column:
+        tree = ttk.Treeview(view, columns=[key for key, *_ in columns], style="Check.Treeview" if checks else "Treeview",
+                            show="tree headings" if tree_column or checks else "headings", selectmode=select, height=4)
+        if checks:
+            tree.heading("#0", text="", anchor="w", command=lambda name=tab: self.tick_all(name))
+            tree.column("#0", width=px(40), minwidth=px(40), stretch=False)
+        elif tree_column:
             tree.heading("#0", text=tree_column[0], anchor="w")
             tree.column("#0", width=px(tree_column[1]), minwidth=px(120), stretch=True)
         for key, title, width, stretch, anchor in columns:
@@ -376,7 +390,146 @@ class StoragePage(CleanupPanel, CloudPanel):
         self.storage_trees[tab] = tree
         self.storage_empty[tab] = EmptyState(view, self.paint, icon_name="good", text="",  # type: ignore[attr-defined]
                                              scale=self.scale)  # type: ignore[attr-defined]
+        if checks:
+            self.enable_ticks(tab, whole_column=True)
         return tree
+
+    # ------------------------------------------------------------ tick boxes
+    def enable_ticks(self, tab: str, *, whole_column: bool) -> None:
+        """Give ``tab``'s rows tick boxes that add or remove a row from the selection.
+
+        ``whole_column``: the table's first column is only the box (Big files, Old files);
+        otherwise the box sits before the name and only the box itself ticks (Google Drive).
+        Ctrl+click and Shift+click still work as usual; Ctrl+A or the heading box ticks every row.
+        """
+        tree = self.storage_trees[tab]
+        self.storage_tick_tabs = (*self.storage_tick_tabs, tab)
+        self.storage_tick_column[tab] = whole_column
+        self.storage_tickable[tab] = set()
+        self.storage_ticked[tab] = set()
+        tree.bind("<Button-1>", lambda event, name=tab: self._tick_click(event, name), add="+")
+        tree.bind("<space>", lambda event, name=tab: self._tick_rows(name, tree.focus()) or "break")
+        for key in ("<Control-a>", "<Control-A>"):
+            tree.bind(key, lambda event, name=tab: self.tick_all(name, on=True) or "break")
+        tree.bind("<<TreeviewSelect>>", lambda event, name=tab: self._paint_ticks(name), add="+")
+
+    def _tick_box(self, tab: str, iid: str, *, locked: bool = False) -> Any:
+        """Note whether a new row can be ticked; the image it starts with (nothing selected yet)."""
+        if not locked:
+            self.storage_tickable[tab].add(iid)
+        if not self.check_images:  # type: ignore[attr-defined]
+            return ""
+        return self.check_images["locked" if locked else "off"]  # type: ignore[attr-defined]
+
+    def _reset_ticks(self, tab: str) -> None:
+        """Before a table is filled again."""
+        self.storage_tickable[tab] = set()
+        self.storage_ticked[tab] = set()
+
+    def _tick_targets(self, tab: str, iid: str) -> list[str]:
+        """The rows a click on ``iid``'s box ticks: the row itself, or every row in its group."""
+        tickable = self.storage_tickable.get(tab, set())
+        if iid in tickable:
+            return [iid]
+        tree = self.storage_trees[tab]
+        return [child for child in tree.get_children(iid) if child in tickable] if tree.exists(iid) else []
+
+    def _on_tick(self, event: tk.Event, tab: str) -> str:
+        """The row whose box was clicked, or ''."""
+        tree = self.storage_trees[tab]
+        iid = tree.identify_row(event.y)
+        if not iid or tree.identify_region(event.x, event.y) not in ("tree", "cell"):
+            return ""
+        if self.storage_tick_column.get(tab):
+            return iid if tree.identify_column(event.x) == "#0" else ""
+        return iid if "image" in tree.identify_element(event.x, event.y) else ""
+
+    def _tick_click(self, event: tk.Event, tab: str) -> str | None:
+        if int(event.state) & 0x0005:  # Shift or Ctrl: Tk's own range and toggle selection
+            return None
+        iid = self._on_tick(event, tab)
+        if not iid or not self._tick_targets(tab, iid):
+            return None  # an ordinary click (a locked row's box selects just that row)
+        self._tick_rows(tab, iid)
+        return "break"
+
+    def _tick_double(self, event: tk.Event, tab: str) -> str | None:
+        """A quick second click on a box ticks again instead of opening the file."""
+        if tab not in self.storage_tick_tabs:
+            return None
+        return self._tick_click(event, tab)
+
+    def _tick_rows(self, tab: str, iid: str) -> None:
+        tree = self.storage_trees[tab]
+        targets = self._tick_targets(tab, iid) if iid else []
+        if not targets:
+            return
+        selected = set(tree.selection())
+        if all(target in selected for target in targets):
+            tree.selection_remove(*targets)
+        else:
+            tree.selection_add(*targets)
+        tree.focus(iid)  # Shift+click picks a range from here
+        tree.focus_set()
+
+    def _tick_order(self, tab: str) -> list[str]:
+        tree = self.storage_trees[tab]
+        tickable = self.storage_tickable.get(tab, set())
+        order: list[str] = []
+        for iid in tree.get_children():
+            if iid in tickable:
+                order.append(iid)
+            order.extend(child for child in tree.get_children(iid) if child in tickable)
+        return order
+
+    def tick_all(self, tab: str, *, on: bool | None = None) -> None:
+        """Tick every row that can be cleared, or untick them all if they already are."""
+        tree = self.storage_trees[tab]
+        rows = self._tick_order(tab)
+        if on is None:
+            selected = set(tree.selection())
+            on = not rows or not all(iid in selected for iid in rows)
+        tree.selection_set(rows if on else ())
+        tree.focus_set()
+
+    def _tick_state(self, rows: list[str], selected: set[str]) -> Any:
+        picked = sum(1 for iid in rows if iid in selected)
+        if not rows:
+            return self.check_images["locked"]  # type: ignore[attr-defined]
+        return self.check_images["on" if picked == len(rows) else "some" if picked else "off"]  # type: ignore[attr-defined]
+
+    def _paint_ticks(self, tab: str, *, full: bool = False) -> None:
+        """Match the boxes to the selection (only the rows that changed, unless ``full``)."""
+        tree = self.storage_trees.get(tab)
+        if tree is None:
+            return
+        tickable = self.storage_tickable.get(tab, set())
+        selection = tree.selection()
+        selected = set(selection) & tickable
+        if self.check_images:  # type: ignore[attr-defined]
+            images = self.check_images  # type: ignore[attr-defined]
+            if full:
+                for iid in self.storage_rows[tab]:
+                    if tree.exists(iid):
+                        tree.item(iid, image=images["on" if iid in selected else "off" if iid in tickable
+                                                    else "locked"])
+            else:
+                for iid in selected ^ self.storage_ticked.get(tab, set()):
+                    if iid in tickable and tree.exists(iid):
+                        tree.item(iid, image=images["on" if iid in selected else "off"])
+            for group in self.storage_tick_groups.get(tab, ()):
+                if tree.exists(group):
+                    rows = [child for child in tree.get_children(group) if child in tickable]
+                    tree.item(group, image=self._tick_state(rows, selected) if rows else "")
+            if self.storage_tick_column.get(tab):
+                tree.heading("#0", image=self._tick_state(self._tick_order(tab), selected))
+        self.storage_ticked[tab] = selected
+        rows = self.storage_rows[tab]
+        picked = [rows[iid] for iid in selection if iid in rows]
+        size = sum(int(getattr(item, "size", 0) or 0) for item in picked)
+        self.storage_picked[tab] = (f"{len(picked):,} file{'s' if len(picked) != 1 else ''} selected · "
+                                    f"{format_size(size)}" if picked else "")
+        self._set_storage_hint()
 
     # -------------------------------------------------------------- drives
     def _storage_shown(self) -> None:
@@ -659,17 +812,20 @@ class StoragePage(CleanupPanel, CloudPanel):
         tree.delete(*tree.get_children())
         rows = self.storage_rows[tab]
         rows.clear()
+        self._reset_ticks(tab)
         home = Path.home()
         for index, info in enumerate(files):
             iid = self._next_iid(tab)
             rows[iid] = info
             tags = ["alternate"] if index % 2 else []
-            if info.locked():
+            locked = bool(info.locked())
+            if locked:
                 tags.append("locked")
-            tree.insert("", tk.END, iid=iid, tags=tuple(tags), values=(
-                info.name, format_size(info.size), when(info),
-                notifier.friendly_folder(Path(info.folder), home), file_note(info)))
+            tree.insert("", tk.END, iid=iid, tags=tuple(tags), image=self._tick_box(tab, iid, locked=locked),
+                        values=(info.name, format_size(info.size), when(info),
+                                notifier.friendly_folder(Path(info.folder), home), file_note(info)))
         self._toggle_empty(tab, not files, empty)
+        self._paint_ticks(tab)
 
     def _toggle_empty(self, tab: str, empty: bool, text: str) -> None:
         state = self.storage_empty[tab]
@@ -852,8 +1008,10 @@ class StoragePage(CleanupPanel, CloudPanel):
             text = {
                 "overview": "Open a folder to see what's inside. Folders marked system, project or excluded are "
                             "never offered for clearing.",
-                "biggest": "The largest files on the scanned drives.",
-                "old": "Files that have sat in your inbox folders untouched for a while.",
+                "biggest": "The largest files on the scanned drives. Tick the boxes to pick several, "
+                           "or Ctrl+A for all.",
+                "old": "Files that have sat in your inbox folders untouched for a while. Tick the boxes to pick "
+                       "several, or Ctrl+A for all.",
                 "cleanup": "Click a row's box to tick it. Caches and temporary files are deleted — apps make them "
                            "again; leftovers in Downloads go to the Recycle Bin.",
                 "duplicates": {"exact": "The same file in more than one place. The copy marked keep stays.",
@@ -861,6 +1019,9 @@ class StoragePage(CleanupPanel, CloudPanel):
                                "similar": "Photos that look the same but aren't identical — check the preview. "
                                           "The biggest, sharpest one is kept."}.get(self.storage_dup_view, ""),
             }.get(tab, "")
+        picked = self.storage_picked.get(tab, "")
+        if picked:
+            text = f"{picked}  ·  {text}" if tab == "cloud" else picked
         self.storage_hint.configure(text=text)
         if self.storage_wrap_job is None and not self.closing:
             self.storage_wrap_job = self.root.after_idle(self._wrap_storage_hint)
@@ -946,8 +1107,16 @@ class StoragePage(CleanupPanel, CloudPanel):
                     return groups[index].copies[position or 0]
         return None
 
+    def _focused_info(self, tab: str) -> storage.FileInfo | None:
+        """The row last clicked if it's selected, else the first selected one."""
+        tree = self.storage_trees[tab]
+        focus = self.storage_rows[tab].get(tree.focus())
+        if isinstance(focus, storage.FileInfo) and tree.focus() in tree.selection():
+            return focus
+        return next(iter(self._selected_infos(tab)), None)
+
     def _storage_reveal(self, tab: str) -> None:
-        info = self._selected_copy() if tab == "duplicates" else next(iter(self._selected_infos(tab)), None)
+        info = self._selected_copy() if tab == "duplicates" else self._focused_info(tab)
         if info is None:
             return
         if isinstance(info, storage.FolderInfo):
@@ -1046,10 +1215,13 @@ class StoragePage(CleanupPanel, CloudPanel):
                 menu.add_command(label="Recycle this group's extras", state=off,
                                  command=lambda: self._recycle_duplicates(selected=True))
             else:
-                menu.add_command(label="Move to Google Drive…", state=off, command=lambda: self.offload_selected(tab))
-                menu.add_command(label="Move to the Recycle Bin", state=off,
+                count = len(self._selected_infos(tab))
+                what = f"{count:,} files " if count > 1 else ""
+                menu.add_command(label=f"Move {what}to Google Drive…", state=off,
+                                 command=lambda: self.offload_selected(tab))
+                menu.add_command(label=f"Move {what}to the Recycle Bin", state=off,
                                  command=lambda: self._recycle_selected(tab))
-            info = self._selected_copy() if tab == "duplicates" else next(iter(self._selected_infos(tab)), None)
+            info = self._selected_copy() if tab == "duplicates" else self._focused_info(tab)
             if info is not None:
                 menu.add_separator()
                 menu.add_command(label="Never offer files from this folder…", state=off,

@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import __version__, notifier
-from .config import Settings, load_settings
+from .config import Settings, ai_service, load_settings
 from .formatting import batch_status, format_local_time
 from .insights import summarize
 from .models import PlannedMove
@@ -161,6 +161,12 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument("--cleanup-empty", action="store_true",
                       help="After --apply, remove empty subfolders left behind in scanned folders")
 
+    picked = subparsers.add_parser("files", help="Sort just the files you name (what Explorer's right-click "
+                                                 "'Sort now' does); preview unless --apply is supplied")
+    picked.add_argument("paths", nargs="+", help="Files to sort; a folder stands for the files directly inside it")
+    picked.add_argument("--json", action="store_true", help="Print planned/applied actions as JSON")
+    picked.add_argument("--apply", action="store_true", help="Actually move the files, as one undoable batch")
+
     watch = subparsers.add_parser("watch", help="Poll configured inboxes; preview unless --apply is supplied")
     watch.add_argument("--folder", help="Watch one folder instead of configured inboxes")
     watch.add_argument("--recursive", action="store_true", help="Include subfolders")
@@ -261,6 +267,41 @@ def _run_storage(settings: Settings, config_path: Path, args: argparse.Namespace
     return 0
 
 
+def _run_files(settings: Settings, organizer: Organizer, args: argparse.Namespace) -> int:
+    """Sort just the named files, the way Explorer's right-click menu does."""
+    from .explorer import gather
+
+    selection = gather(args.paths, settings)
+    for path, reason in selection.left_out:
+        print(f"LEFT OUT: {path} ({reason})", file=sys.stderr)
+    moves = organizer.plan(selection.files)
+    for path, reason in organizer.last_plan_errors:
+        print(f"WARNING: left {path} alone, it couldn't be read: {reason}", file=sys.stderr)
+    if args.apply and moves:
+        batch_id, results = organizer.apply(moves)
+        for failed, reason in organizer.last_failures:
+            print(f"WARNING: could not move {failed.source}: {reason}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"batch_id": batch_id, "moves": _moves_payload(results, applied=True)}, indent=2))
+        else:
+            _display(results, applied=True)
+            _summary(results, organizer)
+            moved = sum(1 for item in results if item.note != "duplicate skipped")
+            print(f"\nApplied batch {batch_id}: {moved} file(s) moved. Run 'undo' to restore it.")
+        _notify_moves(results, settings)
+    elif args.json:
+        print(json.dumps({"moves": _moves_payload(moves, applied=False)}, indent=2))
+    else:
+        _display(moves)
+        _summary(moves, organizer)
+        if moves:
+            print("\nPreview only: nothing was changed. Add --apply when the destinations look right.")
+    if organizer.classifier.last_ai_error:
+        print(f"WARNING: {ai_service(settings)[0]} was unavailable; local fallback used: "
+              f"{organizer.classifier.last_ai_error}")
+    return 0 if selection.files or not selection.left_out else 1
+
+
 def _run_check(settings: Settings, config_path: Path) -> int:
     print(f"Config: {config_path.resolve()}")
     print(f"Duplicate policy: {settings.on_duplicate}   Default root: {settings.default_location}")
@@ -272,13 +313,14 @@ def _run_check(settings: Settings, config_path: Path) -> int:
     print("\nInboxes:")
     for folder in settings.inbox_folders:
         print(f"  {folder} ({'ready' if folder.exists() else 'not found; skipped'})")
+    ai_name, ai_model, ai_key = ai_service(settings)
     if settings.gemini.enabled:
-        state = "ready" if os.environ.get("GEMINI_API_KEY") else "enabled, but GEMINI_API_KEY is not set"
-        print(f"\nGemini: {state}  (model {settings.gemini.model})")
-        print(f"Gemini content subfolders: {'on' if settings.gemini.suggest_subfolder else 'off'}"
+        state = "ready" if os.environ.get(ai_key) else f"enabled, but {ai_key} is not set"
+        print(f"\n{ai_name}: {state}  (model {ai_model})")
+        print(f"{ai_name} content subfolders: {'on' if settings.gemini.suggest_subfolder else 'off'}"
               f"  (reuse look-alike folders: {'on' if settings.gemini.reuse_similar_folders else 'off'})")
     else:
-        print("\nGemini: disabled")
+        print(f"\n{ai_name}: disabled")
     notify = settings.notifications
     print(f"Notifications: {'on' if notify.enabled else 'off'} (up to {notify.max_files} files per toast)")
     print(f"Hidden files: {'included' if settings.include_hidden else 'skipped'}")
@@ -303,6 +345,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         return _run_check(settings, args.config)
+
+    if args.command == "files":
+        return _run_files(settings, organizer, args)
 
     if args.command == "storage":
         return _run_storage(settings, args.config, args)
@@ -457,8 +502,9 @@ def main(argv: list[str] | None = None) -> int:
                 if args.stats:
                     _print_stats(files, moves)
                 print("\nPreview only: nothing was changed. Add --apply when the destinations look right.")
-        if organizer.classifier.last_gemini_error:
-            print(f"WARNING: Gemini was unavailable; local fallback used: {organizer.classifier.last_gemini_error}")
+        if organizer.classifier.last_ai_error:
+            print(f"WARNING: {ai_service(settings)[0]} was unavailable; local fallback used: "
+                  f"{organizer.classifier.last_ai_error}")
         return 0
 
     seen: dict[str, tuple[int, int]] = {}

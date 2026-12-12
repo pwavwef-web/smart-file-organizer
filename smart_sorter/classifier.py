@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
+import logging
 import mimetypes
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,6 +19,12 @@ from .config import Settings
 from .dates import capture_datetime
 from .destinations import RenderContext, resolve_destination
 from .models import Classification
+
+
+log = logging.getLogger(__name__)
+# The latest time the AI couldn't be used: (when, service, why). None once it works again.
+# The About health check shows it, so falling back to local sorting is never silent.
+last_ai_failure: tuple[float, str, str] | None = None
 
 
 # --- Extension taxonomy -----------------------------------------------------
@@ -71,8 +80,22 @@ GENERIC_DESTINATIONS: dict[str, str] = {
 
 _SCREENSHOT_HINTS = ("screenshot", "screen shot", "screen-shot", "snip", "capture", "screen recording")
 _SUBFOLDER_SANITISE = re.compile(r"[^A-Za-z0-9 _-]+")
-# Existing folder names shown to Gemini per category, so the prompt stays small.
+# Existing folder names shown to the AI per category, so the prompt stays small.
 _MAX_HINT_FOLDERS = 60
+
+# --- Claude -------------------------------------------------------------------
+# Pictures Claude reads as they are. Anything else (TIFF, BMP, HEIC…), or a
+# picture over the size limit, is sent as a smaller JPEG copy instead.
+_CLAUDE_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+                       ".gif": "image/gif", ".webp": "image/webp"}
+_CLAUDE_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_CLAUDE_RESIZED_EDGE = 2000
+# Thinking is always on for current Claude models and counts towards this, so
+# leave room above the small JSON answer.
+_CLAUDE_MAX_TOKENS = 4096
+# Models that can hand a declined request to another model inside the same call.
+_CLAUDE_FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5",
+                           "claude-sonnet-5-5"}
 
 
 def _normalise(value: str) -> str:
@@ -99,7 +122,7 @@ def _extract_json(text: str) -> dict:
             raise
         parsed = json.loads(match.group(0))
     if not isinstance(parsed, dict):
-        raise ValueError("Gemini response was not a JSON object")
+        raise ValueError("The AI's answer was not a JSON object")
     return parsed
 
 
@@ -107,7 +130,14 @@ class FileClassifier:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        self.last_gemini_error: str | None = None
+        self.claude_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        # Why the AI was skipped for the last file that fell back to local sorting.
+        self.last_ai_error: str | None = None
+        self._claude = None  # the Anthropic client, made on first use
+        # Set when Claude can't work at all this run (bad key, package missing),
+        # so the remaining files don't each wait on a call that will fail.
+        self._claude_stopped = False
+        self._logged_ai_errors: set[str] = set()
         # Subfolders named earlier in this run that do not exist on disk yet, so
         # one preview never plans "Action Plan" and "Action Plans" side by side.
         self._planned_folders: dict[str, list[str]] = {}
@@ -119,11 +149,39 @@ class FileClassifier:
             return local
 
         base = self._generic_rule(path)
-        if self.settings.gemini.enabled and self.api_key:
-            refined = self._gemini_rule(path, extracted_text, base)
+        if self.settings.gemini.enabled:
+            refined = None
+            if self.settings.ai_provider == "claude":
+                if self.claude_key and not self._claude_stopped:
+                    refined = self._claude_rule(path, extracted_text, base)
+            elif self.api_key:
+                refined = self._gemini_rule(path, extracted_text, base)
             if refined is not None:
                 return refined
         return base
+
+    @property
+    def last_gemini_error(self) -> str | None:  # the name from before Claude was an option
+        return self.last_ai_error
+
+    @property
+    def _ai_name(self) -> str:
+        return "Claude" if self.settings.ai_provider == "claude" else "Gemini"
+
+    def _ai_failed(self, service: str, path: Path, why: str) -> None:
+        """Remember why the AI was skipped for this file, and say so in the app log once per reason."""
+        global last_ai_failure
+        self.last_ai_error = why
+        last_ai_failure = (time.time(), service, why)
+        if why not in self._logged_ai_errors:
+            self._logged_ai_errors.add(why)
+            log.warning("%s could not be used for %s, so it was sorted by rules and file type: %s",
+                        service, path.name, why)
+
+    def _ai_answered(self, classification: Classification) -> Classification:
+        global last_ai_failure
+        last_ai_failure = None
+        return classification
 
     @staticmethod
     def _looks_like_screenshot(path: Path, base: Classification) -> bool:
@@ -148,9 +206,18 @@ class FileClassifier:
             )
         return None
 
+    def _categories(self) -> list[str]:
+        """Every category a file may be given: the user's rules, then the built-in ones."""
+        return list(dict.fromkeys([rule.name for rule in self.settings.rules] + list(GENERIC_DESTINATIONS)))
+
     def _build_prompt(self, path: Path, extracted_text: str) -> str:
+        instructions, details = self._prompt_parts(path, extracted_text)
+        return instructions + details
+
+    def _prompt_parts(self, path: Path, extracted_text: str) -> tuple[str, str]:
+        """The prompt in two parts: what to do, and the file's own (untrusted) details."""
         settings = self.settings.gemini
-        choices = [rule.name for rule in self.settings.rules] + list(GENERIC_DESTINATIONS)
+        choices = self._categories()
         wants_title = self._wants_title(path)
         prompt = (
             "Classify one personal computer file for safe organization. "
@@ -184,10 +251,10 @@ class FileClassifier:
                 )
         else:
             prompt += "\n"
-        prompt += f"Filename: {path.name}\nExtension: {path.suffix.casefold()}"
+        details = f"Filename: {path.name}\nExtension: {path.suffix.casefold()}"
         if extracted_text and settings.send_document_text:
-            prompt += f"\nBeginning of locally extracted text:\n{extracted_text[:8_000]}"
-        return prompt
+            details += f"\nBeginning of locally extracted text:\n{extracted_text[:8_000]}"
+        return prompt, details
 
     def _gemini_answer(self, path: Path, extracted_text: str) -> dict:
         """Call Gemini and return the parsed JSON answer. Raises on failure."""
@@ -230,45 +297,152 @@ class FileClassifier:
 
     def _gemini_rule(self, path: Path, extracted_text: str, base: Classification) -> Classification | None:
         try:
-            answer = self._gemini_answer(path, extracted_text)
-            # Screenshots stay in the Screenshots bucket; Gemini only names the
-            # content subfolder (e.g. Console) instead of re-bucketing the file.
-            if self._looks_like_screenshot(path, base):
-                category = "Screenshots"
-            else:
-                category = str(answer.get("category", base.category))
-            destination = self._destination_for_category(category)
-            if destination is None:
-                category, destination = base.category, base.destination
-            confidence = max(0.0, min(1.0, float(answer.get("confidence", 0.7))))
-            reason = str(answer.get("reason", "Gemini content classification"))[:160]
-            if self.settings.gemini.suggest_subfolder:
-                suggested = _sanitise_subfolder(str(answer.get("subfolder", "")))
-                if suggested:
-                    subfolder, exists = self._settle_subfolder(path, category, destination, suggested)
-                    destination = f"{destination}\\{subfolder}"
-                    if not exists:
-                        note = f"new folder: {subfolder}"
-                    elif subfolder.casefold() == suggested.casefold():
-                        note = f"existing folder: {subfolder}"
-                    else:
-                        note = f"existing folder: {subfolder}, not a new '{suggested}'"
-                    reason = f"{reason} ({note})"[:160]
-            title = versions.clean_title(answer.get("title", "")) if self._wants_title(path) else ""
-            return Classification(
-                category=category,
-                destination=destination,
-                confidence=confidence,
-                reason=reason,
-                source="Gemini",
-                title=title,
-            )
+            return self._ai_answered(self._refined(path, base, self._gemini_answer(path, extracted_text), "Gemini"))
         except (OSError, ValueError, KeyError, IndexError, TypeError, json.JSONDecodeError, urllib.error.URLError) as exc:
-            self.last_gemini_error = str(exc)
+            self._ai_failed("Gemini", path, str(exc))
             return None
 
+    def _refined(self, path: Path, base: Classification, answer: dict, source: str) -> Classification:
+        """Turn the AI's answer into a classification, never trusting it blindly."""
+        # Screenshots stay in the Screenshots bucket; the AI only names the
+        # content subfolder (e.g. Console) instead of re-bucketing the file.
+        if self._looks_like_screenshot(path, base):
+            category = "Screenshots"
+        else:
+            category = str(answer.get("category", base.category))
+        destination = self._destination_for_category(category)
+        if destination is None:
+            category, destination = base.category, base.destination
+        confidence = max(0.0, min(1.0, float(answer.get("confidence", 0.7))))
+        reason = str(answer.get("reason", f"{source} content classification"))[:160]
+        if self.settings.gemini.suggest_subfolder:
+            suggested = _sanitise_subfolder(str(answer.get("subfolder", "")))
+            if suggested:
+                subfolder, exists = self._settle_subfolder(path, category, destination, suggested)
+                destination = f"{destination}\\{subfolder}"
+                if not exists:
+                    note = f"new folder: {subfolder}"
+                elif subfolder.casefold() == suggested.casefold():
+                    note = f"existing folder: {subfolder}"
+                else:
+                    note = f"existing folder: {subfolder}, not a new '{suggested}'"
+                reason = f"{reason} ({note})"[:160]
+        title = versions.clean_title(answer.get("title", "")) if self._wants_title(path) else ""
+        return Classification(
+            category=category,
+            destination=destination,
+            confidence=confidence,
+            reason=reason,
+            source=source,
+            title=title,
+        )
+
+    # --- Claude -------------------------------------------------------------
+    def _claude_client(self):
+        if self._claude is None:
+            import anthropic  # loaded on first use, so sorting without Claude never pays for it
+
+            # Reads ANTHROPIC_API_KEY itself. One retry: a file is not worth a long wait.
+            self._claude = anthropic.Anthropic(timeout=60.0, max_retries=1)
+        return self._claude
+
+    @staticmethod
+    def _claude_image(path: Path) -> dict[str, object] | None:
+        """The picture as a block Claude accepts, or None when it can't be sent."""
+        media_type = _CLAUDE_IMAGE_TYPES.get(path.suffix.casefold())
+        if media_type and path.stat().st_size <= _CLAUDE_MAX_IMAGE_BYTES:
+            data = path.read_bytes()
+        else:
+            try:
+                from PIL import Image
+
+                with Image.open(path) as image:
+                    image.thumbnail((_CLAUDE_RESIZED_EDGE, _CLAUDE_RESIZED_EDGE))
+                    buffer = io.BytesIO()
+                    image.convert("RGB").save(buffer, "JPEG", quality=85)
+            except Exception:  # no Pillow, or a format it can't open: sort by name instead
+                return None
+            media_type, data = "image/jpeg", buffer.getvalue()
+        return {"type": "image", "source": {"type": "base64", "media_type": media_type,
+                                            "data": base64.standard_b64encode(data).decode("ascii")}}
+
+    def _answer_schema(self, path: Path) -> dict[str, object]:
+        """The exact JSON shape Claude must answer in, so there is nothing to repair."""
+        properties: dict[str, object] = {
+            "category": {"type": "string", "enum": self._categories()},
+            "confidence": {"type": "number"},
+            "reason": {"type": "string"},
+        }
+        if self.settings.gemini.suggest_subfolder:
+            properties["subfolder"] = {"type": "string"}
+        if self._wants_title(path):
+            properties["title"] = {"type": "string"}
+        return {"type": "object", "properties": properties, "required": list(properties),
+                "additionalProperties": False}
+
+    def _claude_answer(self, path: Path, extracted_text: str) -> dict:
+        """Call Claude and return the parsed JSON answer. Raises on failure."""
+        allowed = self.settings.gemini  # what may be sent is the same whichever AI is picked
+        claude = self.settings.claude
+        instructions, details = self._prompt_parts(path, extracted_text)
+        content: list[dict[str, object]] = []
+        suffix = path.suffix.casefold()
+        if path.stat().st_size <= allowed.max_file_bytes:
+            if suffix in IMAGE_EXTENSIONS and allowed.send_images:
+                image = self._claude_image(path)
+                if image is not None:
+                    content.append(image)
+            elif suffix == ".pdf" and allowed.send_pdf_files:
+                encoded = base64.standard_b64encode(path.read_bytes()).decode("ascii")
+                content.append({"type": "document",
+                                "source": {"type": "base64", "media_type": "application/pdf", "data": encoded}})
+        content.append({"type": "text", "text": details})
+        request: dict[str, object] = {
+            "model": claude.model,
+            "max_tokens": _CLAUDE_MAX_TOKENS,
+            "system": instructions,
+            "messages": [{"role": "user", "content": content}],
+            "output_config": {"effort": claude.effort,
+                              "format": {"type": "json_schema", "schema": self._answer_schema(path)}},
+        }
+        client = self._claude_client()
+        if claude.model in _CLAUDE_FALLBACK_MODELS:
+            # If the model declines a file, the API re-runs the request on a fallback model.
+            response = client.beta.messages.create(betas=["server-side-fallback-2026-07-01"],
+                                                   fallbacks="default", **request)
+        else:
+            response = client.messages.create(**request)
+        if response.stop_reason == "refusal":
+            raise ValueError("Claude declined to look at this file")
+        if response.stop_reason == "max_tokens":
+            raise ValueError("Claude's answer was cut short")
+        return _extract_json("".join(block.text for block in response.content if block.type == "text"))
+
+    def _claude_rule(self, path: Path, extracted_text: str, base: Classification) -> Classification | None:
+        try:
+            import anthropic
+        except ImportError:
+            self._claude_stopped = True
+            self._ai_failed("Claude", path, "The anthropic package is not installed")
+            return None
+        try:
+            return self._ai_answered(self._refined(path, base, self._claude_answer(path, extracted_text), "Claude"))
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+            self._claude_stopped = True
+            why = "Claude did not accept the key in ANTHROPIC_API_KEY"
+        except anthropic.RateLimitError:
+            why = "Claude's rate limit was reached"
+        except anthropic.APIStatusError as exc:
+            why = f"Claude answered with error {exc.status_code}: {exc.message}"[:200]
+        except anthropic.APIConnectionError:
+            why = "Claude could not be reached"
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError) as exc:
+            why = str(exc)
+        self._ai_failed("Claude", path, why)
+        return None
+
     def _wants_title(self, path: Path) -> bool:
-        """Ask Gemini for a description only when the name tells nothing."""
+        """Ask the AI for a description only when the name tells nothing."""
         return self.settings.gemini.describe_generic_names and versions.is_generic_name(path.stem)
 
     def _captured(self, path: Path) -> datetime:
@@ -278,7 +452,7 @@ class FileClassifier:
 
     def _category_dir(self, path: Path, category: str, template: str) -> Path | None:
         """The folder a category's template puts ``path`` in, dates filled in."""
-        ctx = RenderContext(when=self._captured(path), ext=path.suffix, category=category, source="Gemini")
+        ctx = RenderContext(when=self._captured(path), ext=path.suffix, category=category, source=self._ai_name)
         try:
             return resolve_destination(template, path.name, root_map=self.settings.locations,
                                        default_root=self.settings.default_location, ctx=ctx).parent

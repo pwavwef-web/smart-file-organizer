@@ -5,13 +5,13 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "SmartFileOrganizer"
 MUTEX_NAME = "Local\\SmartFileOrganizer.SingleInstance"
-HANDOFF_NAME = "handoff.json"
 _ERROR_ALREADY_EXISTS = 183
 
 
@@ -98,28 +98,42 @@ class SingleInstance:
 
 
 def write_handoff(directory: Path, payload: dict[str, object]) -> Path:
-    """Leave a request (e.g. a folder to preview) for the running window."""
+    """Leave a request (a folder to preview, files from Explorer) for the running window.
+
+    Each request gets its own file, so two quick right-clicks queue up instead
+    of the second one replacing the first.
+    """
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / HANDOFF_NAME
-    temp = target.with_suffix(".tmp")
+    target = directory / f"handoff-{time.time_ns():020d}-{os.getpid()}.json"
+    temp = target.with_name(target.name + ".tmp")
     temp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(temp, target)
     return target
 
 
-def take_handoff(directory: Path) -> dict[str, object] | None:
-    target = directory / HANDOFF_NAME
-    if not target.exists():
-        return None
+def _handoff_files(directory: Path) -> list[Path]:
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        payload = None
-    try:
-        target.unlink()
+        found = [path for path in directory.glob("handoff*.json") if path.is_file()]
     except OSError:
-        pass
-    return payload if isinstance(payload, dict) else None
+        return []
+    # "handoff.json" (from an older copy of the app) first, then the queue, oldest first.
+    return sorted(found, key=lambda path: (path.name != "handoff.json", path.name))
+
+
+def take_handoff(directory: Path) -> dict[str, object] | None:
+    """The oldest waiting request, removed from the queue (unreadable ones are dropped)."""
+    for target in _handoff_files(directory):
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        if isinstance(payload, dict):
+            return payload
+    return None
 
 
 # ---------------------------------------------------------------- Recycle Bin

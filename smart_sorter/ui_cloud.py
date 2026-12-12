@@ -182,7 +182,9 @@ class CloudPanel:
         tree = self.storage_table("cloud", (("size", "Size", 84, False, "e"), ("when", "Changed", 130, False, "w"),  # type: ignore[attr-defined]
                                             ("folder", "Folder", 280, True, "w"), ("note", "", 190, False, "w")),
                                   tree_column=("File", 250))
-        tree.bind("<Double-1>", lambda event: self.open_in_drive_selected())
+        self.enable_ticks("cloud", whole_column=False)  # type: ignore[attr-defined]
+        self.storage_tick_groups["cloud"] = ("cloud-ready", "cloud-moved")  # type: ignore[attr-defined]
+        tree.bind("<Double-1>", lambda event: self._tick_double(event, "cloud") or self.open_in_drive_selected())  # type: ignore[attr-defined]
         frame = self.action_row("cloud", (  # type: ignore[attr-defined]
             ("Connect…", self.connect_cloud, "TButton", "Set up Google Drive (once)"),
             ("Open in Drive", self.open_in_drive_selected, "TButton", "Open the selected file in Google Drive"),
@@ -201,6 +203,7 @@ class CloudPanel:
         rows = self.storage_rows["cloud"]  # type: ignore[attr-defined]
         tree.delete(*tree.get_children())
         rows.clear()
+        self._reset_ticks("cloud")  # type: ignore[attr-defined]
         self.cloud_moved = []
         if self.settings is not None:
             try:
@@ -219,7 +222,8 @@ class CloudPanel:
                 iid = f"cloud-c-{index}"
                 rows[iid] = info
                 idle = max(0, int((time.time() - info.last_touched) // 86400))
-                tree.insert("cloud-ready", tk.END, iid=iid, text=info.name, tags=("other",), values=(
+                tree.insert("cloud-ready", tk.END, iid=iid, text=f" {info.name}", tags=("other",),
+                            image=self._tick_box("cloud", iid), values=(  # type: ignore[attr-defined]
                     format_size(info.size), format_mtime(info.modified),
                     notifier.friendly_folder(Path(info.folder), home),
                     f"untouched for {idle:,} days" if idle >= 2 else "changed recently"))
@@ -234,7 +238,8 @@ class CloudPanel:
             for index, item in enumerate(self.cloud_moved):
                 iid = f"cloud-m-{index}"
                 rows[iid] = item
-                tree.insert("cloud-moved", tk.END, iid=iid, text=item.name, tags=("other",), values=(
+                tree.insert("cloud-moved", tk.END, iid=iid, text=f" {item.name}", tags=("other",),
+                            image=self._tick_box("cloud", iid), values=(  # type: ignore[attr-defined]
                     format_size(item.size), format_local_time(item.timestamp),
                     notifier.friendly_folder(Path(item.folder), home),
                     "Drive for desktop" if item.cloud == cloud.KIND_DESKTOP else "Google Drive"))
@@ -246,7 +251,7 @@ class CloudPanel:
         if hasattr(self, "cloud_connect_button"):
             self.cloud_connect_button.configure(text="Disconnect" if connected else "Connect…",
                                                 command=self.disconnect_cloud if connected else self.connect_cloud)
-        self._set_storage_hint()  # type: ignore[attr-defined]
+        self._paint_ticks("cloud")  # type: ignore[attr-defined]  (group boxes, then the hint)
 
     def cloud_target_set(self) -> bool:
         choice = str(self.ui_state.cloud_target or "")

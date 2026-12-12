@@ -1,19 +1,21 @@
 # Smart File Organizer
 
-A Windows-friendly Python organizer that previews every decision before moving anything. It uses explicit local rules first, optionally asks Gemini about ambiguous files, routes each file to the **real Windows system folder** it belongs in (Videos, Music, Pictures, Documents) or a catch-all Library, avoids overwriting duplicates, records every move, and can undo the latest batch.
+A Windows-friendly Python organizer that previews every decision before moving anything. It uses explicit local rules first, optionally asks Gemini or Claude about ambiguous files, routes each file to the **real Windows system folder** it belongs in (Videos, Music, Pictures, Documents) or a catch-all Library, avoids overwriting duplicates, records every move, and can undo the latest batch.
 
 ## Requirements
 
 - **Windows 10 or 11** — the organizer resolves destinations through the Win32 Known Folder API.
 - **Python 3.9+** — check with `python --version`. Get it from [python.org](https://www.python.org/downloads/) and tick *Add Python to PATH* during install.
 - No third-party packages are required; the core runs on the Python standard library.
-- Optional: [`pypdf`](https://pypi.org/project/pypdf/) for local PDF text matching, and a [Gemini API key](#gemini-setup-optional) for content-aware sorting of ambiguous files.
+- Optional: [`pypdf`](https://pypi.org/project/pypdf/) for local PDF text matching, and a [Gemini API key](#gemini-setup-optional) or a [Claude API key](#claude-setup-optional) for content-aware sorting of ambiguous files. Claude also needs the `anthropic` package.
 
 ## Installation
 
 ### Windows desktop app
 
-Run `release/SmartFileOrganizer-Setup-2.2.1.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, an optional **Tidy with Smart File Organizer** entry on the folder right-click menu, and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+Run `release/SmartFileOrganizer-Setup-2.4.0.exe` to install the standalone app for your Windows account. Python is bundled. Setup adds Start menu and desktop shortcuts, optional Explorer right-click entries (see below), and an entry in Windows Installed Apps for uninstalling. Installing over an older version keeps your settings and history.
+
+New in 2.4 — **sort straight from Explorer**: select any files, right-click, and pick **Smart File Organizer › Sort now** to file them all in one undoable batch, or **Preview where they'd go…** to check first in the app. Folders keep **Tidy with Smart File Organizer**. See [Explorer right-click menu](#explorer-right-click-menu).
 
 New in 2.1 — a much bigger **Storage** page:
 
@@ -29,7 +31,7 @@ New in 2.0:
 - **Find anything** (`Ctrl+K`): search every file the app has moved, by any name it has had, see where it is now, open it or put it back.
 - **Teach it once**: *Always sort files like this here* turns a category correction into a rule.
 - **Tray icon**: closing the window keeps auto-tidy running in the notification area; right-click the icon to pause it for an hour, tidy now, find a file or quit.
-- **Smart names**: with Gemini on, `Screenshot 2026-11-04 191104.png` becomes `Screenshot 2026-11-04 191104 - API usage quotas.png`.
+- **Smart names**: with Gemini or Claude on, `Screenshot 2026-11-04 191104.png` becomes `Screenshot 2026-11-04 191104 - API usage quotas.png`.
 
 The desktop app has eight pages, reachable from the sidebar or `Ctrl+1`…`Ctrl+8`:
 
@@ -42,19 +44,19 @@ The desktop app has eight pages, reachable from the sidebar or `Ctrl+1`…`Ctrl+
   - **Overview**: a usage meter per drive, how fast free space is changing ("1.2 GB less free each day lately — full in about 40 days"), and a folder tree you can open level by level. Right-click a folder to never offer files from it.
   - **Clean up**: temporary files, browser caches (Chrome, Edge, Firefox, Brave, Vivaldi, Opera), app caches (Discord, Slack, Teams, VS Code), crash reports, developer package caches, unfinished downloads, old installers, empty folders and the Recycle Bin. Tick what to clear. Caches and temporary files are *deleted* (apps make them again); leftovers in Downloads go to the Recycle Bin; the Recycle Bin is only emptied when you tick it. Files used in the last 3 days, read-only or system files, a temporary folder any app still has open, and a browser's cache while it's running are always left alone.
   - **Duplicates**: exact copies, **copied folders** (every file compared) and **similar photos**, with a preview of the photo kept beside the one selected. One copy always stays.
-  - **Big files** and **Old files**: the largest files and inbox files untouched for months, to recycle or move to Google Drive.
+  - **Big files** and **Old files**: the largest files and inbox files untouched for months, to recycle or move to Google Drive. Tick the box beside each file you want (or the box in the heading, or Ctrl+A, for all of them), then act on them together.
   - **Google Drive**: big files you haven't changed for months, and everything already moved there, with *Open in Drive* and *Bring back*.
 
   Your own files only ever go to the **Windows Recycle Bin**, after a confirmation and a fresh re-check of each one. Every clean-up and move is listed in Activity. Windows, program and app files, anything inside a project (`.git`, `node_modules` and the like), hidden files, online-only OneDrive files and folders you excluded are never offered. Scans are read-only and run in the background.
 - **Rules**: add, edit and delete custom rules with validation, try a file to see where it would go, and browse the destination roots.
-- **Settings**: inbox folders, scheduled tidy, duplicate policy, review threshold, timing, ignore lists, notifications, Gemini, Storage (low-space alerts, the weekly check and clean, similar photos, copied folders, excluded folders, Google Drive), light/dark theme, auto-tidy and opening at sign-in. Saving validates first and keeps `config.json.bak`.
+- **Settings**: inbox folders, scheduled tidy, duplicate policy, review threshold, timing, ignore lists, notifications, AI help (Gemini or Claude), Storage (low-space alerts, the weekly check and clean, similar photos, copied folders, excluded folders, Google Drive), light/dark theme, auto-tidy, opening at sign-in and the Explorer right-click menu. Saving validates first and keeps `config.json.bak`.
 - **About**: where everything is stored, including the app log, and a health check.
 
 The app has a glassy light and dark look with gentle motion — pages slide in, numbers count up — that follows Windows' *Animation effects* setting and can be switched off under Settings › App.
 
 Preview never moves files. **Auto-tidy** (sidebar pill or Settings) sorts new files in your inbox folders while the app is open. **Scheduled tidy** (Settings) sorts them at the days and times you pick instead. Press `F1` for every keyboard shortcut. See [CHANGELOG.md](CHANGELOG.md) for the full list of changes.
 
-Settings live in `%LOCALAPPDATA%\Smart File Organizer\config.json` and survive app upgrades and uninstall. Fresh installations use local classification; Gemini is disabled until configured. To import an existing checkout's settings once before launching the installed app:
+Settings live in `%LOCALAPPDATA%\Smart File Organizer\config.json` and survive app upgrades and uninstall. Fresh installations use local classification; Gemini and Claude are disabled until configured. To import an existing checkout's settings once before launching the installed app:
 
 ```powershell
 python -c "from pathlib import Path; from smart_sorter.desktop import prepare_user_config; prepare_user_config(Path('config.json').resolve())"
@@ -65,7 +67,7 @@ Import preserves absolute destination paths and the original history file, so de
 Each installer has a `.sha256` file beside it. To check a download is intact, compare it with:
 
 ```powershell
-(Get-FileHash .\release\SmartFileOrganizer-Setup-2.2.1.exe -Algorithm SHA256).Hash
+(Get-FileHash .\release\SmartFileOrganizer-Setup-2.4.0.exe -Algorithm SHA256).Hash
 ```
 
 To rebuild on Windows, create `.venv`, install `requirements-build.txt`, install [Inno Setup](https://jrsoftware.org/isdl.php), then run the script below. It finds `ISCC.exe` in `.tools\InnoSetup` or the usual install folders; pass `-InnoCompiler 'C:\path\to\ISCC.exe'` otherwise. The version comes from `smart_sorter/__init__.py`.
@@ -74,7 +76,7 @@ To rebuild on Windows, create `.venv`, install `requirements-build.txt`, install
 .\packaging\build.ps1
 ```
 
-The build runs the whole test suite first and stops if a test fails (`-SkipTests` skips them for a local experiment, never for a release). After PyInstaller it runs the finished app with `--self-check`, which loads every module, the bundled assets and Tcl/Tk without opening a window, so a packaging mistake fails the build. Packaging follows the [PyInstaller windowed app options](https://pyinstaller.org/en/stable/usage.html). The installer and its checksum are written to `release/`. The original command-line workflow remains available below.
+The build runs the whole test suite first and stops if a test fails (`-SkipTests` skips them for a local experiment, never for a release). After PyInstaller it runs the finished app with `--self-check`, which loads every module, the bundled assets and Tcl/Tk without opening a window, so a packaging mistake fails the build. Packaging follows the [PyInstaller windowed app options](https://pyinstaller.org/en/stable/usage.html). The installer and its checksum are written to `release/`. After installing, `python packaging\check_explorer_menu.py - FILE...` prints the right-click menu Explorer builds for those files, without clicking; give an entry's text instead of `-` to run it. The original command-line workflow remains available below.
 
 ### From source
 
@@ -147,6 +149,25 @@ python -m smart_sorter copies --stack
 
 See [First run](#first-run) below for a fuller walkthrough, and [Always-on auto-sort](#always-on-auto-sort) to keep it running in the background.
 
+## Explorer right-click menu
+
+Select one file or a few hundred in File Explorer, right-click, and choose **Smart File Organizer**:
+
+| Entry | What happens |
+|-------|--------------|
+| **Sort now** | Every selected file is filed by your rules (and Gemini or Claude, if on) as **one batch**. A notification says where they went; click it to open the folder. Undo the batch from Activity, like any other. |
+| **Preview where they'd go…** | The app opens on the Sort plan with *just those files*. Change a category, drop a row, then **Organize**. *Show folders instead* goes back to folder previews. |
+
+A folder in the selection stands for the files directly inside it. Shortcuts, `desktop.ini`, Office lock files (`~$…`) and anything matching your ignore lists are left out and named in the notification. A file you pick is sorted even if it is hidden or already in your library, so a misfiled file can be put right. With the app open, the request goes to its window and waits its turn behind any task that's already running; with the app closed, *Sort now* sorts in the background and exits, and *Preview* opens the app.
+
+Right-click a folder for **Tidy with Smart File Organizer**, or the empty space inside one for **Tidy this folder…**, to preview a whole folder. You can also drop files on the app's desktop icon to preview just those.
+
+On Windows 11 the entries are under **Show more options** (or Shift+right-click), like every classic menu entry; only Store-packaged apps can add to the short menu.
+
+Setup adds the entries when *Add Smart File Organizer to the right-click menu* is ticked. Turn them on or off any time under **Settings › App**; the About health check says whether they're there. Uninstalling removes them. From the command line, `python -m smart_sorter files PATH... [--apply]` does what *Sort now* does.
+
+How it works: each menu entry is a per-user COM **DropTarget** verb (`HKCU\Software\Classes`, no admin rights). Explorer starts `SmartFileOrganizer.exe --explorer sort -Embedding` once and drops the whole selection on it in one call. A plain command-line entry would start one copy of the app per selected file. The server runs in its own process, never inside Explorer, so it can't slow Explorer down or crash it. The app writes these keys itself (`SmartFileOrganizer.exe --register-shell` / `--unregister-shell`, which Setup runs), so Setup and Settings always agree.
+
 ## Safety model
 
 - `scan` and `watch` are preview-only by default.
@@ -164,7 +185,7 @@ See [First run](#first-run) below for a fuller walkthrough, and [Always-on auto-
 - Shortcuts and system files (`.lnk`, `.url`, `.ini`) are ignored.
 - Dotfiles are skipped by default, and `ignore_patterns` can exclude glob-style names such as `*.bak`.
 - Optional confidence review can route weak classifications to `{Library}\Review\<Category>`.
-- Gemini sees a file only when no local keyword rule matches. The controls are in `config.json`.
+- Gemini or Claude sees a file only when no local keyword rule matches. The controls are in `config.json`.
 
 ## Google Drive setup (optional)
 
@@ -308,6 +329,29 @@ Before a new subfolder is created, the sorter looks for one that already means t
 
 The plan's *Why* column says which happened, e.g. `(existing folder: Action Plan, not a new 'Action Plans')`. Twins made before this existed can be merged on the **Folders** page or with `folders --merge`.
 
+## Claude setup (optional)
+
+Claude can do the same job as Gemini: pick the category, name a content subfolder and describe files with meaningless names. Only one of the two is used at a time. Create an API key in the [Claude Console](https://platform.claude.com/) and save it for your Windows account:
+
+```powershell
+[Environment]::SetEnvironmentVariable("ANTHROPIC_API_KEY", "your-key-here", "User")
+```
+
+Do not paste the key into `config.json`. Restart the app (or PowerShell) after saving it. Then pick **Claude (Anthropic)** under Settings › AI help, or set it in `config.json`:
+
+```json
+"ai_provider": "claude",
+"claude": {"model": "claude-opus-5-5", "effort": "low"}
+```
+
+From source, install the SDK first with `python -m pip install anthropic`; the desktop app bundles it. `python -m smart_sorter check` shows which service is in use and whether its key was found.
+
+- `model` is any current Claude model. `claude-opus-5-5` is the default; `claude-haiku-5-5` costs far less per file. Claude's API is billed by use.
+- `effort` is how hard Claude thinks about each file: `low` (the default), `medium`, `high`, `xhigh` or `max`.
+- The switches under `"gemini"` apply to both services: `enabled`, `send_images`, `send_pdf_files`, `send_document_text`, `suggest_subfolder`, `reuse_similar_folders`, `describe_generic_names` and `max_file_bytes`.
+- Claude reads JPEG, PNG, GIF and WebP as they are. Other pictures, and pictures over 5 MB, are sent as a smaller JPEG copy; the file itself is not changed.
+- If Claude can't be reached or declines a file, the file is sorted by your rules and its type.
+
 ## Desktop notifications
 
 When files are moved in `--apply`/live mode, a Windows toast summarizes the batch and the folder each file landed in (e.g. `Moved Screenshot… -> Pictures\Screenshots\2026\Terminal`). One toast is shown per batch, listing up to `notifications.max_files` files. Turn it off with `notifications.enabled: false`. Notifications are best-effort and never block or crash sorting. Click the toast or its **Open folder** button to open the destination in File Explorer. For a batch containing multiple destination folders, the toast opens the first listed file's folder.
@@ -345,6 +389,7 @@ Additional config knobs:
 - `stats` (or `stats --json`) prints all-time totals by category and by how files were recognized.
 - `scan --apply --cleanup-empty` removes empty subfolders left behind by a recursive scan.
 - `folders` lists look-alike folders in your sorted locations; `folders --merge` folds each group into its fullest folder as one batch you can undo with `undo --batch ID`.
+- `files PATH...` previews sorting just the files you name (a folder stands for the files directly inside it); add `--apply` to move them as one batch, `--json` for machine-readable output. It's what Explorer's *Sort now* does.
 - `--version` prints the installed version.
 
 PDF text extraction is optional. Install `pypdf` if you want local PDF keyword matching before Gemini:
@@ -362,6 +407,7 @@ The desktop app keeps its own files in `%LOCALAPPDATA%\Smart File Organizer`. *A
 | File | What it holds |
 |------|---------------|
 | `logs\app.log` | Start-up, each auto-tidy and scheduled tidy batch, files that were busy and will be retried, and any unexpected error with its details. It rolls over at 1 MB and keeps three older logs (`app.log.1`…`.3`). |
+| `logs\explorer.log` | Each right-click request from Explorer: how many files, what was sorted and what was left out, and any error. |
 | `logs\crash.log` | Low-level details if the app ever crashes outright. Usually empty. |
 | `desktop-error.log` | Why the app couldn't start, when it says so on screen. |
 | `config.json`, `config.json.bak` | Your settings and the copy from before the last save. |

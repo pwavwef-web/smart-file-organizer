@@ -14,7 +14,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Icon generation failed.' }
     $version = & $python packaging/version_info.py build/version_info.txt
     if ($LASTEXITCODE -ne 0) { throw 'Version resource generation failed.' }
-    & $python -m PyInstaller --noconfirm --clean --windowed --onedir --name SmartFileOrganizer --icon smart_sorter/assets/organizer.ico --version-file build/version_info.txt --add-data 'smart_sorter/assets:smart_sorter/assets' --hidden-import pypdf desktop_launcher.pyw
+    & $python -m PyInstaller --noconfirm --clean --windowed --onedir --name SmartFileOrganizer --icon smart_sorter/assets/organizer.ico --version-file build/version_info.txt --add-data 'smart_sorter/assets:smart_sorter/assets' --hidden-import pypdf --hidden-import anthropic desktop_launcher.pyw
     if ($LASTEXITCODE -ne 0) { throw 'App build failed.' }
     # Smoke test: the frozen app must import everything it needs before it is packaged.
     & (Join-Path $projectRoot 'dist\SmartFileOrganizer\SmartFileOrganizer.exe') --self-check | Out-Null

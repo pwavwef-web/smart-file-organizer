@@ -123,20 +123,25 @@ class CleanupPanel:
         big = size * 4
         c = self.colors
 
-        def box(fill: str | None, edge: str, tick: bool) -> Any:
+        def box(fill: str | None, edge: str, mark: str = "") -> Any:
             image = Image.new("RGBA", (big, big), (0, 0, 0, 0))
             draw = ImageDraw.Draw(image)
             draw.rounded_rectangle((4, 4, big - 5, big - 5), radius=big // 5, fill=fill, outline=edge,
                                    width=max(4, big // 10))
-            if tick:
+            if mark == "tick":
                 draw.line([(big * 0.27, big * 0.52), (big * 0.44, big * 0.69), (big * 0.75, big * 0.33)],
                           fill=c["accent_ink"], width=max(5, big // 9), joint="curve")
+            elif mark == "dash":  # some, not all, rows ticked
+                draw.line([(big * 0.3, big * 0.5), (big * 0.7, big * 0.5)], fill=c["accent_ink"],
+                          width=max(5, big // 9))
             return ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=self.root)
 
-        self.check_images = {"on": box(c["accent"], c["accent"], True), "off": box(c["card"], c["faint"], False),
-                             "locked": box(c["soft"], c["border"], False)}
+        self.check_images = {"on": box(c["accent"], c["accent"], "tick"), "off": box(c["card"], c["faint"]),
+                             "some": box(c["accent"], c["accent"], "dash"), "locked": box(c["soft"], c["border"])}
         if self.junk_report is not None and "cleanup" in getattr(self, "storage_trees", {}):
             self._fill_cleanup()
+        for tab in getattr(self, "storage_tick_tabs", ()):
+            self._paint_ticks(tab, full=True)  # type: ignore[attr-defined]
 
     # ---------------------------------------------------------- measuring
     def _junk_on_show(self) -> None:

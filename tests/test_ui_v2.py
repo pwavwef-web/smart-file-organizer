@@ -184,6 +184,31 @@ class CopyStackPageTests(AppTestCase):
         self.assertEqual(raw["on_name_clash"], "number")
         self.assertFalse(raw["gemini"]["describe_generic_names"])
 
+    def test_ai_service_round_trip(self) -> None:
+        from smart_sorter.ui import AI_CHOICES
+
+        self.app._load_settings_form()
+        self.assertEqual(self.app.s_vars["ai"].get(), AI_CHOICES["gemini"])
+        self.assertEqual(self.app.s_vars["claude_model"].get(), "claude-opus-5-5")
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "", "GEMINI_API_KEY": "set"}):
+            self.app.s_vars["ai"].set(AI_CHOICES["claude"])
+            self.assertIn("No ANTHROPIC_API_KEY", self.app.gemini_key_label.cget("text"))
+            self.app.s_vars["ai"].set(AI_CHOICES["gemini"])
+            self.assertIn("✓", self.app.gemini_key_label.cget("text"))
+        self.app.s_vars["ai"].set(AI_CHOICES["claude"])
+        self.app.s_vars["claude_model"].set("  claude-haiku-5-5 ")
+        self.assertTrue(self.app.settings_dirty)
+        raw = self.app._collect_settings_raw()
+        self.assertEqual(raw["ai_provider"], "claude")
+        self.assertEqual(raw["claude"]["model"], "claude-haiku-5-5")
+        self.config.write_text(json.dumps(raw), encoding="utf-8")
+        settings = load_settings(self.config)
+        self.assertEqual((settings.ai_provider, settings.claude.model), ("claude", "claude-haiku-5-5"))
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "set"}):
+            self.assertEqual(self.app._gemini_state(settings), "Claude: off · sorting uses your rules and file types")
+        self.app.s_vars["claude_model"].set("")
+        self.assertEqual(self.app._collect_settings_raw()["claude"]["model"], "claude-opus-5-5")
+
 
 class BatchCopyTests(AppTestCase):
     """The Copy button beside each path in Batch details. The real clipboard is left alone."""

@@ -552,6 +552,14 @@ def apply_styles(style: ttk.Style, c: dict[str, str], scale: float = 1.0) -> Non
         ("Treeitem.focus", {"side": "left", "sticky": "", "children": [("Treeitem.text", {"side": "left", "sticky": ""})]}),
     ]})])
     style.configure("Item", focuscolor=c["card"])
+    # Tick-box tables (Big files, Old files): the first column holds only a box, lined up with
+    # the select-all box in its heading.
+    style.layout("Check.Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+        ("Treeitem.image", {"side": "left", "sticky": ""})]})])
+    style.configure("Check.Treeview.Item", padding=(p(8), 0, 0, 0))
+    style.layout("Check.Treeview.Heading", [("Sorter.Heading.cell", {"sticky": "nswe"}), ("Treeheading.padding", {
+        "sticky": "nswe", "children": [("Treeheading.image", {"side": "left", "sticky": ""}),
+                                       ("Treeheading.text", {"sticky": "we"})]})])
 
     # ---- status chip in the footer
     chip_r = s(12)

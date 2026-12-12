@@ -15,8 +15,8 @@ from typing import Any, Callable, Iterable
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, applog, config_store, learn, locate, notifier, winshell
-from .config import Settings, load_settings
+from . import __version__, applog, classifier as classifier_module, config_store, explorer, learn, locate, notifier, winshell
+from .config import Settings, ai_service, load_settings
 from .folder_match import FolderGroup
 from .formatting import (
     AGE_UNITS,
@@ -85,6 +85,8 @@ class PreviewResult:
     folders: tuple[Path, ...] = ()
     recursive: bool = False
     unreadable: int = 0  # files plan() had to leave out (damaged, odd dates)
+    picked: bool = False  # files picked in Explorer rather than a folder
+    left_out: int = 0  # picked files the settings never move (shortcuts, lock files)
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,7 @@ VIEW_LARGE = "Large files (100 MB+)"
 VIEWS = (VIEW_ALL, VIEW_PENDING, VIEW_LOW, VIEW_DUPLICATES, VIEW_LARGE)
 LOW_CONFIDENCE = 0.6
 HIGH_CONFIDENCE = 0.8
+AI_CHOICES = {"gemini": "Gemini (Google)", "claude": "Claude (Anthropic)"}
 DUPLICATE_CHOICES = {
     "separate": "Keep both — park the copy in Duplicates",
     "skip": "Leave the copy where it is",
@@ -200,7 +203,8 @@ def shorten_path(value: str, limit: int = 84) -> str:
 class SmartSorterApp(StoragePage):
     def __init__(self, root: tk.Tk, config_path: Path, *, handoff_dir: Path | None = None,
                  start_folder: str | None = None, background: bool = False, tray: bool = False,
-                 notice: str | None = None, watch_storage: bool = False) -> None:
+                 notice: str | None = None, watch_storage: bool = False,
+                 start_files: list[str] | None = None) -> None:
         self.root = root
         self.watch_storage = watch_storage  # free-space alerts and the weekly junk check (the real app only)
         self.last_error_notice = 0.0
@@ -236,6 +240,8 @@ class SmartSorterApp(StoragePage):
         self.preview_settings: Settings | None = None
         self.preview_folders: tuple[Path, ...] = ()
         self.preview_recursive = False
+        self.picked_files: list[Path] = []  # files picked in Explorer: the plan covers just these
+        self.explorer_requests: list[tuple[str, list[str]]] = []  # waiting for the current task to finish
         self.history_rows: dict[str, dict[str, Any]] = {}
         self.history_data: list[dict[str, Any]] = []
         self.busy = False
@@ -306,6 +312,7 @@ class SmartSorterApp(StoragePage):
         self.theme_var = tk.StringVar(value=self.ui_state.theme)
         self.auto_tidy_var = tk.BooleanVar(value=False)
         self.startup_var = tk.BooleanVar(value=winshell.startup_enabled())
+        self.explorer_var = tk.BooleanVar(value=explorer.registered())
         self.details_var = tk.BooleanVar(value=self.ui_state.show_details)
         self.animations_var = tk.BooleanVar(value=self.ui_state.animations)
         self.tray_var = tk.BooleanVar(value=self.ui_state.close_to_tray)
@@ -321,6 +328,7 @@ class SmartSorterApp(StoragePage):
             variable.trace_add("write", self._invalidate_preview)
         for variable in (self.extensions_var, self.categories_var, self.limit_var, self.min_age_var):
             variable.trace_add("write", lambda *args: self._update_filter_badge())
+        self.folder_var.trace_add("write", lambda *args: self._folder_typed())
         self.search_var.trace_add("write", lambda *args: self._schedule_render())
         self.category_filter_var.trace_add("write", lambda *args: self._render_plan())
         self.view_filter_var.trace_add("write", lambda *args: self._render_plan())
@@ -336,6 +344,8 @@ class SmartSorterApp(StoragePage):
             self._start_tray()
         if start_folder:
             self.root.after(250, lambda: self.open_folder_request(start_folder))
+        if start_files:
+            self.root.after(250, lambda: self.explorer_request("preview", list(start_files)))
         if notice:
             self.root.after(700, lambda: self._show_notice(notice, background=background))
         if background:
@@ -612,6 +622,20 @@ class SmartSorterApp(StoragePage):
         reset.bind("<Button-1>", lambda event: self._reset_filters())
         self.filters.grid_remove()
 
+        self.picked_bar = ttk.Frame(source, style="Card.TFrame")
+        self.picked_bar.grid(row=3, column=0, columnspan=5, sticky="ew", pady=(px(8), 0))
+        self.picked_bar.columnconfigure(1, weight=1)
+        glyph, family = icon("files")
+        self._label(self.picked_bar, text=glyph, font=(family, 11), fg="accent").grid(row=0, column=0,
+                                                                                     padx=(0, px(8)))
+        self.picked_label = self._label(self.picked_bar, text="", fg="ink", anchor="w", font=(FONT, 9))
+        self.picked_label.grid(row=0, column=1, sticky="ew")
+        back = ttk.Label(self.picked_bar, text="Show folders instead", style="Link.TLabel", cursor="hand2")
+        back.grid(row=0, column=2, padx=(px(10), 0))
+        back.bind("<Button-1>", lambda event: self._clear_picked())
+        self._tip(back, "Go back to previewing a folder, or all your inboxes")
+        self.picked_bar.grid_remove()
+
         plan = self._card(page, padding=(px(14), px(10)))
         plan.grid(row=4, column=0, sticky="nsew")
         plan.columnconfigure(0, weight=1)
@@ -783,6 +807,7 @@ class SmartSorterApp(StoragePage):
     def _quick_pick(self, folder: str) -> None:
         if self.busy:
             return
+        self._clear_picked()
         self.folder_var.set(folder)
         self.preview()
 
@@ -792,8 +817,99 @@ class SmartSorterApp(StoragePage):
         if self.busy or not folder:
             return
         self._show_page("plan")
+        self._clear_picked()
         self.folder_var.set(folder)
         self.preview()
+
+    # ------------------------------------------------- files from Explorer
+    def explorer_request(self, action: str, files: list[str]) -> None:
+        """Explorer's *Sort now* or *Preview* on selected files (see explorer.py).
+
+        Requests wait their turn while another task runs, so none is lost.
+        """
+        files = [item for item in files if item]
+        if action not in explorer.ACTIONS or not files:
+            return
+        if action == "preview":
+            self._bring_to_front()
+        self.explorer_requests.append((action, files))
+        if self.busy or (self.worker and self.worker.is_alive()):
+            self.status_var.set(f"Explorer's request ({len(files)} item(s)) is next, once this finishes")
+        self._serve_explorer_requests()
+
+    def _serve_explorer_requests(self) -> None:
+        if self.closing or not self.explorer_requests or self.busy or (self.worker and self.worker.is_alive()):
+            return
+        action, files = self.explorer_requests.pop(0)
+        if action == "preview":
+            self.preview_picked(files)
+        else:
+            self.sort_picked(files)
+
+    def preview_picked(self, files: list[str]) -> None:
+        """Show where just these files would go; Organize moves them as usual."""
+        self._bring_to_front()
+        self._show_page("plan")
+        self.folder_var.set("")
+        self.picked_files = [Path(item) for item in files]
+        folders = {path.parent for path in self.picked_files}
+        where = f" (from {next(iter(folders)).name or next(iter(folders))})" if len(folders) == 1 else ""
+        count = len(self.picked_files)
+        self.picked_label.configure(
+            text=f"Just the {'file' if count == 1 else f'{count} items'} you picked in Explorer{where} "
+                 f"— nothing else is in this plan.")
+        self.picked_bar.grid()
+        self.preview()
+
+    def _clear_picked(self) -> None:
+        if not self.picked_files:
+            return
+        self.picked_files = []
+        self.picked_bar.grid_remove()
+
+    def _folder_typed(self) -> None:
+        if self.picked_files and self.folder_var.get().strip():
+            self._clear_picked()  # a folder was typed or chosen: that's what to preview now
+
+    def sort_picked(self, files: list[str]) -> None:
+        """Explorer's *Sort now*: move the picked files straight away, as one undoable batch."""
+        if not self._load_config_from_entry(show_errors=True) or self.settings is None:
+            return
+        settings = self.settings
+
+        def progress(done: int, total: int, path: Path) -> None:
+            self.queue.put(("progress", (done, total, f"Sorting {path.name}")))
+
+        def work() -> explorer.SortOutcome:
+            return explorer.sort_selection(settings, files, lock=self.fs_lock, on_progress=progress)
+
+        self._start_task(f"Sorting {len(files)} item(s) from Explorer…", work, self._show_explorer_sort)
+
+    def _show_explorer_sort(self, payload: object) -> None:
+        outcome = payload if isinstance(payload, explorer.SortOutcome) else None
+        if outcome is None:
+            return
+        title, message, folder = explorer.describe(outcome)
+        # The person is looking at Explorer, not this window: always say what happened.
+        threading.Thread(target=notifier.notify, args=(title, message), kwargs={"open_folder": folder},
+                         name="notify", daemon=True).start()
+        moved = outcome.moved
+        self.status_var.set(f"{title} (from Explorer)")
+        if outcome.ai_error and self.settings is not None:
+            self.gemini_var.set(f"{ai_service(self.settings)[0]} fallback used: {outcome.ai_error}"[:90])
+        if not moved:
+            return
+        self.toast.show(f"✓  {title} from Explorer.", [
+            ("Undo", lambda: self.undo_batch(outcome.batch_id, confirm=False)),
+            ("Open folder", lambda: winshell.open_path(moved[0].destination.parent))], duration_ms=12000)
+        sources = {move.source for move in moved}
+        if any(move.source in sources for move in self.preview_moves):
+            # Some rows in the open plan were just moved: that plan is out of date.
+            if any(path.resolve() in sources for path in self.picked_files):
+                self._clear_picked()
+            self._invalidate_preview()
+            self.summary_var.set("Some of these files were just sorted from Explorer. Preview again for a fresh plan.")
+        self._files_changed()
 
     def _bring_to_front(self) -> None:
         try:
@@ -960,7 +1076,7 @@ class SmartSorterApp(StoragePage):
 
         self.category_chart = chart_card(2, 0, "Where things went", "Top categories, all time", 200)
         self.month_chart = chart_card(2, 1, "Last six months", "Files organized per month", 200)
-        self.classifier_chart = chart_card(3, 0, "How files were recognized", "Rules, Gemini or file type", 110)
+        self.classifier_chart = chart_card(3, 0, "How files were recognized", "Rules, AI or file type", 110)
         folders = self._card(body)
         folders.grid(row=3, column=1, sticky="nsew", padx=(3, 0), pady=(0, self.px(4)))
         folders.columnconfigure(0, weight=1)
@@ -1061,6 +1177,7 @@ class SmartSorterApp(StoragePage):
             "cleanup": tk.BooleanVar(), "min_age": tk.StringVar(), "interval": tk.StringVar(),
             "ignored_ext": tk.StringVar(), "patterns": tk.StringVar(), "notify": tk.BooleanVar(),
             "notify_max": tk.StringVar(), "gemini": tk.BooleanVar(), "model": tk.StringVar(),
+            "ai": tk.StringVar(), "claude_model": tk.StringVar(),
             "g_images": tk.BooleanVar(), "g_pdf": tk.BooleanVar(), "g_text": tk.BooleanVar(),
             "g_subfolder": tk.BooleanVar(), "g_reuse": tk.BooleanVar(), "versions": tk.BooleanVar(),
             "g_titles": tk.BooleanVar(),
@@ -1187,16 +1304,23 @@ class SmartSorterApp(StoragePage):
         check("Show a Windows notification after files are moved", "notify")
         labelled("Files listed per notification", ttk.Entry(body, textvariable=self.s_vars["notify_max"], width=8))
 
-        section("Gemini", "Optional AI help for recognizing what's inside files.")
+        section("AI help", "Optional: Gemini or Claude can look inside files to recognize them.")
         self.gemini_key_label = ttk.Label(body, text="", style="CardSmall.TLabel")
         self.gemini_key_label.grid(row=row, column=0, columnspan=3, sticky="w", pady=(0, 4))
         row += 1
-        check("Use Gemini to classify files", "gemini")
-        labelled("Model", ttk.Entry(body, textvariable=self.s_vars["model"]))
-        check("Send images to Gemini", "g_images")
-        check("Send PDF files to Gemini", "g_pdf")
-        check("Send extracted document text to Gemini", "g_text")
-        check("Let Gemini name a content subfolder (e.g. Screenshots\\2026\\Terminal)", "g_subfolder")
+        check("Use AI to classify files", "gemini")
+        ai_choice = ttk.Combobox(body, textvariable=self.s_vars["ai"], values=tuple(AI_CHOICES.values()),
+                                 state="readonly")
+        labelled("AI service", ai_choice, "Which AI looks inside files. Each needs its own API key, kept in an "
+                                          "environment variable and never in the settings file.")
+        self.s_vars["ai"].trace_add("write", lambda *args: self._show_ai_key_state())
+        labelled("Gemini model", ttk.Entry(body, textvariable=self.s_vars["model"]))
+        labelled("Claude model", ttk.Entry(body, textvariable=self.s_vars["claude_model"]),
+                 "claude-opus-5-5 is the most careful. claude-haiku-5-5 costs far less per file.")
+        check("Send images to the AI", "g_images")
+        check("Send PDF files to the AI", "g_pdf")
+        check("Send extracted document text to the AI", "g_text")
+        check("Let the AI name a content subfolder (e.g. Screenshots\\2026\\Terminal)", "g_subfolder")
         check("Reuse a look-alike folder instead of making a near-twin (Action Plan / Action Plans)", "g_reuse",
               "Before creating a folder, look for one whose name means the same thing and file it there")
         check("Describe files with meaningless names (Screenshot 2026-11-04 191104 - API usage quotas.png)",
@@ -1261,6 +1385,13 @@ class SmartSorterApp(StoragePage):
                                   variable=self.startup_var, command=self._toggle_startup, style="Switch.TCheckbutton")
         startup.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
         self._tip(startup, "Pairs well with auto-tidy so new downloads are sorted all day")
+        row += 1
+        menu_box = ttk.Checkbutton(body, text="Show Smart File Organizer when I right-click files and folders in "
+                                              "Explorer", variable=self.explorer_var,
+                                   command=self._toggle_explorer_menu, style="Switch.TCheckbutton")
+        menu_box.grid(row=row, column=0, columnspan=3, sticky="w", pady=2)
+        self._tip(menu_box, "Pick some files, right-click, then Smart File Organizer › Sort now or Preview. "
+                            "On Windows 11 it's under Show more options (or Shift+right-click).")
         row += 1
         tray_box = ttk.Checkbutton(body, text="Keep running in the notification area when I close the window",
                                    variable=self.tray_var, command=self._toggle_close_to_tray,
@@ -1330,9 +1461,12 @@ class SmartSorterApp(StoragePage):
         ttk.Button(top, text="Keyboard shortcuts", command=self.show_shortcuts).grid(row=0, column=1, padx=(8, 0))
         ttk.Button(top, text="Show welcome tips", command=self.show_welcome).grid(row=0, column=2, padx=(8, 0))
         ttk.Button(top, text="Run again", command=self._refresh_about).grid(row=0, column=3, padx=(8, 0))
-        self.health_frame = ttk.Frame(health, style="Card.TFrame")
-        self.health_frame.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
-        ttk.Label(page, text="MIT licensed · Files never leave your PC unless you switch Gemini on or move them "
+        health.rowconfigure(1, weight=1)
+        # The list outgrows the card on smaller screens: let it scroll rather than cut the last lines off.
+        health_scroll = ScrollableFrame(health, self.paint)
+        health_scroll.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
+        self.health_frame = health_scroll.body
+        ttk.Label(page, text="MIT licensed · Files never leave your PC unless you switch AI help on or move them "
                              "to Google Drive.",
                   style="Hint.TLabel").grid(row=3, column=0, sticky="w", pady=(self.px(4), 0))
 
@@ -1584,11 +1718,22 @@ class SmartSorterApp(StoragePage):
 
     @staticmethod
     def _gemini_state(settings: Settings) -> str:
+        """One line on the AI the settings pick (Gemini or Claude)."""
+        name, model, key = ai_service(settings)
         if not settings.gemini.enabled:
-            return "Gemini: off · sorting uses your rules and file types"
-        if os.environ.get("GEMINI_API_KEY"):
-            return f"Gemini: ready ({settings.gemini.model})"
-        return f"Gemini: on, but GEMINI_API_KEY is not set ({settings.gemini.model})"
+            return f"{name}: off · sorting uses your rules and file types"
+        if os.environ.get(key):
+            return f"{name}: ready ({model})"
+        return f"{name}: on, but {key} is not set ({model})"
+
+    def _show_ai_key_state(self) -> None:
+        """Say under AI help whether the picked service has its API key."""
+        chosen = str(self.s_vars["ai"].get())
+        provider = next((key for key, label in AI_CHOICES.items() if label == chosen), "gemini")
+        name, variable = ("Claude", "ANTHROPIC_API_KEY") if provider == "claude" else ("Gemini", "GEMINI_API_KEY")
+        self.gemini_key_label.configure(
+            text=f"✓ An API key is set in the {variable} environment variable." if os.environ.get(variable) else
+            f"No {variable} environment variable found — {name} stays off until one is set.")
 
     def _selected_folder(self) -> str | None:
         value = self.folder_var.get().strip()
@@ -1617,7 +1762,8 @@ class SmartSorterApp(StoragePage):
         if parsed is None:
             return
         extensions, limit, minimum_age = parsed
-        selected_folder = self._selected_folder()
+        picked = list(self.picked_files)
+        selected_folder = None if picked else self._selected_folder()
         if selected_folder and not Path(selected_folder).expanduser().is_dir():
             messagebox.showerror("Folder not found", f"This folder doesn't exist (or isn't a folder):\n{selected_folder}")
             return
@@ -1632,7 +1778,10 @@ class SmartSorterApp(StoragePage):
             self._refresh_chips()
         self._show_page("plan")
         self._invalidate_preview()
-        folders = tuple([Path(selected_folder).expanduser().resolve()] if selected_folder else settings.inbox_folders)
+        if picked:
+            folders: tuple[Path, ...] = ()
+        else:
+            folders = tuple([Path(selected_folder).expanduser().resolve()] if selected_folder else settings.inbox_folders)
         cancel = self.cancel_event = threading.Event()
 
         def progress(done: int, total: int, path: Path) -> None:
@@ -1641,6 +1790,10 @@ class SmartSorterApp(StoragePage):
         def work() -> PreviewResult:
             organizer = Organizer(settings)
             files: list[Path] = []
+            left_out = 0
+            if picked:
+                selection = explorer.gather(picked, settings)
+                files, left_out = selection.files, len(selection.left_out)
             for folder in folders:
                 files.extend(organizer.discover(folder, recursive=recursive, minimum_age=minimum_age))
             if extensions:
@@ -1663,14 +1816,17 @@ class SmartSorterApp(StoragePage):
                 moves=moves,
                 skipped_in_place=organizer.last_skipped_in_place,
                 duplicates=organizer.last_duplicates,
-                gemini_error=organizer.classifier.last_gemini_error,
+                gemini_error=organizer.classifier.last_ai_error,
                 meta=meta,
                 folders=folders,
-                recursive=recursive,
+                recursive=recursive and not picked,
                 unreadable=len(organizer.last_plan_errors),
+                picked=bool(picked),
+                left_out=left_out,
             )
 
-        where = Path(selected_folder).name if selected_folder else "your inbox folders"
+        where = (f"the {len(picked)} item(s) you picked" if picked else
+                 Path(selected_folder).name if selected_folder else "your inbox folders")
         self._start_task(f"Looking through {where}…", work, self._show_preview, cancellable=True)
 
     def _show_preview(self, payload: object) -> None:
@@ -1699,17 +1855,23 @@ class SmartSorterApp(StoragePage):
             extras.append(f"{result.duplicates} duplicate(s)")
         if result.unreadable:
             extras.append(f"{result.unreadable} couldn't be read and stay put — see the app log")
+        if result.left_out:
+            extras.append(f"{result.left_out} left out — shortcuts, lock files and kinds you've told it to ignore")
         new_folders ={self.moves_by_iid[iid].destination.parent for iid in self.new_folder_rows}
         if new_folders:
             extras.append(f"{len(new_folders)} new folder(s)")
         extra_text = f" ({', '.join(extras)})" if extras else ""
-        self.status_var.set(f"Previewed {len(result.moves)} action(s) from {len(result.files)} file(s){extra_text}")
+        picked_text = " you picked in Explorer" if result.picked else ""
+        self.status_var.set(f"Previewed {len(result.moves)} action(s) from {len(result.files)} file(s)"
+                            f"{picked_text}{extra_text}")
         self.last_scan_var.set(f"Last preview {time.strftime('%H:%M')} · {len(result.files)} file(s) checked")
         if result.gemini_error:
-            self.gemini_var.set(f"Gemini fallback used: {result.gemini_error}"[:90])
+            self.gemini_var.set(f"{ai_service(result.settings)[0]} fallback used: {result.gemini_error}"[:90])
         else:
             self.gemini_var.set(self._gemini_state(result.settings))
-        if not result.moves:
+        if not result.moves and result.picked:
+            self.empty_label.configure(text="These files are already where they belong.\nNothing to move.")
+        elif not result.moves:
             self.empty_label.configure(text="All tidy here — nothing to move.\nTry another folder or include subfolders.")
         self._update_selection()
 
@@ -2434,7 +2596,7 @@ class SmartSorterApp(StoragePage):
         reuse = settings is not None and settings.gemini.reuse_similar_folders
         versions_on = settings is not None and settings.on_name_clash == "versions"
         notes = ["✓  New files go into the closest existing folder, so new twins won't appear."
-                 if reuse else "Reusing look-alike folders is off, so new twins can still appear (Settings › Gemini)."]
+                 if reuse else "Reusing look-alike folders is off, so new twins can still appear (Settings › AI help)."]
         notes.append("✓  A new download of a file you already have replaces it and the older one moves to "
                      "Older versions, so new pile-ups won't appear." if versions_on else
                      "Numbered copies are on, so new pile-ups can still appear (Settings › Sorting).")
@@ -2768,6 +2930,9 @@ class SmartSorterApp(StoragePage):
             gemini = raw.get("gemini", {}) if isinstance(raw.get("gemini"), dict) else {}
             v["gemini"].set(bool(gemini.get("enabled", True)))
             v["model"].set(str(gemini.get("model", "gemini-3.6-flash")))
+            claude = raw.get("claude", {}) if isinstance(raw.get("claude"), dict) else {}
+            v["claude_model"].set(str(claude.get("model", "claude-opus-5-5")))
+            v["ai"].set(AI_CHOICES.get(str(raw.get("ai_provider", "gemini")).casefold(), AI_CHOICES["gemini"]))
             v["g_images"].set(bool(gemini.get("send_images", True)))
             v["g_pdf"].set(bool(gemini.get("send_pdf_files", True)))
             v["g_text"].set(bool(gemini.get("send_document_text", True)))
@@ -2802,10 +2967,7 @@ class SmartSorterApp(StoragePage):
                 self.cloud_settings_label.configure(text=self._cloud_status())
             except Exception:  # never let a damaged sign-in file stop the settings page
                 self.cloud_settings_label.configure(text="")
-            has_key = bool(os.environ.get("GEMINI_API_KEY"))
-            self.gemini_key_label.configure(
-                text="✓ An API key is set in the GEMINI_API_KEY environment variable." if has_key else
-                "No GEMINI_API_KEY environment variable found — Gemini stays off until one is set.")
+            self._show_ai_key_state()
         finally:
             self.loading_form = False
         self._set_settings_dirty(False)
@@ -2882,6 +3044,10 @@ class SmartSorterApp(StoragePage):
         notifications = raw.get("notifications", {}) if isinstance(raw.get("notifications"), dict) else {}
         raw["notifications"] = {**notifications, "enabled": bool(v["notify"].get()),
                                 "max_files": whole("notify_max", "Files per notification", 1)}
+        chosen_ai = str(v["ai"].get())
+        raw["ai_provider"] = next((key for key, label in AI_CHOICES.items() if label == chosen_ai), "gemini")
+        claude = raw.get("claude", {}) if isinstance(raw.get("claude"), dict) else {}
+        raw["claude"] = {**claude, "model": str(v["claude_model"].get()).strip() or "claude-opus-5-5"}
         gemini = raw.get("gemini", {}) if isinstance(raw.get("gemini"), dict) else {}
         raw["gemini"] = {**gemini, "enabled": bool(v["gemini"].get()),
                          "model": str(v["model"].get()).strip() or "gemini-3.6-flash",
@@ -2952,6 +3118,17 @@ class SmartSorterApp(StoragePage):
             self.toast.show(f"✓  Saved. Your inbox folders will be sorted {plan.describe()}.", duration_ms=6000)
             return
         self.toast.show("✓  Settings saved. A backup of the previous file was kept as config.json.bak.", duration_ms=6000)
+
+    def _toggle_explorer_menu(self) -> None:
+        enabled = bool(self.explorer_var.get())
+        try:
+            explorer.register() if enabled else explorer.unregister()
+        except OSError as exc:
+            self.explorer_var.set(not enabled)
+            messagebox.showerror("Explorer menu", str(exc))
+            return
+        self.toast.show("Right-click files in Explorer: Smart File Organizer › Sort now or Preview." if enabled else
+                        "Smart File Organizer is off Explorer's right-click menu.", duration_ms=6000)
 
     def _toggle_startup(self) -> None:
         enabled = bool(self.startup_var.get())
@@ -3234,18 +3411,24 @@ class SmartSorterApp(StoragePage):
                 checks.append(("good", f"Inbox ready: {shorten_path(str(folder))}") if folder.is_dir() else
                               ("warn", f"Inbox not found, skipped: {shorten_path(str(folder))}"))
             gemini = self.settings.gemini
+            ai_name, ai_model, ai_key = ai_service(self.settings)
             if not gemini.enabled:
-                checks.append(("off", "Gemini is off — sorting uses your rules and file types"))
-            elif os.environ.get("GEMINI_API_KEY"):
-                checks.append(("good", f"Gemini ready ({gemini.model})"))
+                checks.append(("off", f"{ai_name} is off — sorting uses your rules and file types"))
+            elif os.environ.get(ai_key):
+                checks.append(("good", f"{ai_name} ready ({ai_model})"))
             else:
-                checks.append(("warn", "Gemini is on but GEMINI_API_KEY is not set"))
+                checks.append(("warn", f"{ai_name} is on but {ai_key} is not set"))
+            failure = classifier_module.last_ai_failure
+            if gemini.enabled and failure is not None:
+                when, service, why = failure
+                checks.append(("warn", f"{service} couldn't be used at {time.strftime('%H:%M', time.localtime(when))}, "
+                                       f"so files were sorted by your rules and file types — {why}"[:170]))
             checks.append(("good" if self.settings.notifications.enabled else "off",
                            "Notifications are " + ("on" if self.settings.notifications.enabled else "off")))
             if gemini.enabled and gemini.suggest_subfolder:
                 checks.append(("good", "New files reuse look-alike folders instead of making twins")
                               if gemini.reuse_similar_folders else
-                              ("off", "Look-alike folder reuse is off — Gemini may make twin folders"))
+                              ("off", f"Look-alike folder reuse is off — {ai_name} may make twin folders"))
             if self.folder_groups:
                 checks.append(("warn", f"{len(self.folder_groups)} set(s) of look-alike folders — "
                                        "merge them on the Folders page"))
@@ -3290,6 +3473,10 @@ class SmartSorterApp(StoragePage):
         startup = winshell.startup_enabled()
         self.startup_var.set(startup)
         checks.append(("good" if startup else "off", "Opens at sign-in" if startup else "Doesn't open at sign-in"))
+        menu = explorer.registered()
+        self.explorer_var.set(menu)
+        checks.append(("good" if menu else "off", "On Explorer's right-click menu for files and folders" if menu else
+                       "Not on Explorer's right-click menu (turn it on in Settings)"))
         tones = {"good": "good", "warn": "warn", "bad": "failed_ink", "off": "faint"}
         for index, (kind, text) in enumerate(checks):
             glyph, family = icon(kind)
@@ -3332,16 +3519,27 @@ class SmartSorterApp(StoragePage):
                 self._refresh_auto_pill()
             self._sync_tray()
             if self.handoff_dir is not None:
-                request = winshell.take_handoff(self.handoff_dir)
-                if request is not None:
-                    folder = str(request.get("folder") or "")
-                    if folder:
-                        self.open_folder_request(folder)
-                    elif request.get("show", True):
-                        self._bring_to_front()
+                for _ in range(20):  # a burst of right-clicks; the rest wait for the next tick
+                    request = winshell.take_handoff(self.handoff_dir)
+                    if request is None:
+                        break
+                    self._handle_handoff(request)
+            self._serve_explorer_requests()
             self._refresh_schedule_status()
             if time.monotonic() >= self.schedule_ready_at:
                 self._schedule_tick()
+
+    def _handle_handoff(self, request: dict[str, object]) -> None:
+        """A request a second launch left for this window (a folder, files from Explorer)."""
+        action, files = str(request.get("explorer") or ""), request.get("files")
+        if action and isinstance(files, list):
+            self.explorer_request(action, [str(item) for item in files if isinstance(item, str)])
+            return
+        folder = str(request.get("folder") or "")
+        if folder:
+            self.open_folder_request(folder)
+        elif request.get("show", True):
+            self._bring_to_front()
 
     def _notify_moves(self, moves: list[PlannedMove], settings: Settings) -> None:
         if not settings.notifications.enabled:
@@ -3625,6 +3823,7 @@ class SmartSorterApp(StoragePage):
             elif not self.busy:
                 self._bring_to_front()
                 self._show_page("plan")
+                self._clear_picked()
                 self.folder_var.set("")
                 self.preview()
         elif command == "auto":
@@ -3718,7 +3917,7 @@ class SmartSorterApp(StoragePage):
 
 
 def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str | None = None,
-        background: bool = False, notice: str | None = None) -> int:
+        background: bool = False, notice: str | None = None, start_files: list[str] | None = None) -> int:
     if os.name == "nt":
         import ctypes
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("SmartFileOrganizer.Desktop")
@@ -3731,6 +3930,6 @@ def run(config_path: Path, *, handoff_dir: Path | None = None, start_folder: str
     if icon.exists():
         root.iconbitmap(default=str(icon))
     SmartSorterApp(root, config_path, handoff_dir=handoff_dir, start_folder=start_folder, background=background,
-                   tray=True, notice=notice, watch_storage=True)
+                   tray=True, notice=notice, watch_storage=True, start_files=start_files)
     root.mainloop()
     return 0

@@ -190,6 +190,9 @@ class SuggestionTests(_App):
     def test_cards_and_their_buttons(self) -> None:
         self.put_junk("setup.log", 30 * MiB)
         self.app.bin_info = lambda root: (300 * MiB, 40)
+        roomy = replace(storage.drive_for_folder(self.disk, label="Test disk"), total=500 * GiB, used=100 * GiB,
+                        free=400 * GiB)  # however full the real drive is, no low-space card comes first
+        self.app.list_drives = lambda: [roomy]
         self.app._show_page("storage")
         self.wait_junk()
         tips = self.app._current_suggestions()
@@ -383,15 +386,19 @@ class GoogleDriveTests(_App):
         self.app.start_storage_scan()
         self.wait_scan()
         tree = self.app.storage_trees["cloud"]
-        self.assertEqual(tree.item("cloud-c-0", "text"), "holiday.mp4")  # suggested: big and untouched for a year
-        tree.selection_set("cloud-c-0")
+        self.assertEqual(tree.item("cloud-c-0", "text").strip(), "holiday.mp4")  # suggested: big and untouched for a year
+        self.app._tick_rows("cloud", "cloud-ready")  # the group's box ticks every file in it
+        self.root.update()
+        self.assertEqual(tree.selection(), ("cloud-c-0",))
+        self.assertIn("1 file selected", self.app.storage_hint.cget("text"))
+        self.assertIn("me@example.com", self.app.storage_hint.cget("text"))
         with patch("smart_sorter.ui_cloud.messagebox.askyesno", return_value=True):
             self.app.offload_selected("cloud")
             self.wait_task()
         self.assertFalse(movie.exists())
         self.assertEqual(len(os.listdir(self.bin)), 1)
         self.assertTrue(tree.exists("cloud-m-0"))
-        self.assertEqual(tree.item("cloud-m-0", "text"), "holiday.mp4")
+        self.assertEqual(tree.item("cloud-m-0", "text").strip(), "holiday.mp4")
         trail = next(item for item in self.app._find_trails() if item.name == "holiday.mp4")
         self.assertEqual(trail.state, "in Google Drive")
         tree.selection_set("cloud-m-0")

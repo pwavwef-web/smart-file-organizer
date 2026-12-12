@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.4.0 — 12 Dec 2026
+
+**Sort files straight from Explorer.** Select any files, right-click, and choose **Smart File Organizer**.
+
+1. **Sort now** files every selected file by your rules (and Gemini or Claude, if on) in one batch. A notification lists where they went and opens the folder when clicked. Undo the batch from Activity, like any other.
+2. **Preview where they'd go…** opens the Sort plan with just those files. A banner says so; review, change categories, then Organize. *Show folders instead*, a quick pick or choosing a folder goes back to folder previews.
+3. Any number of files works, and the app starts **once** for the whole selection, not once per file. Each entry is a COM "DropTarget" verb: Explorer starts the app with `--explorer sort -Embedding` and drops the selection on it in one call. The app runs in its own process, never inside Explorer.
+4. With the app open, the request goes to its window. A request that arrives during another task waits its turn instead of being dropped, and two quick right-clicks queue up instead of the second one replacing the first. With the app closed, *Sort now* sorts in the background and exits; *Preview* opens the app.
+5. A folder in the selection stands for the files directly inside it. Shortcuts, `desktop.ini`, Office lock files and anything matching your ignore lists are left out and named. A hidden file, or one already in your library, is sorted when you pick it.
+6. **Settings › App** has a switch for the right-click menu, and the About health check says whether it's there. Setup's *right-click menu* option now covers files as well as folders. The app writes the menu itself (`--register-shell` / `--unregister-shell`), Setup runs that, and uninstalling removes every key.
+7. Dropping files on the app's icon previews just those files.
+8. New command: `python -m smart_sorter files PATH... [--apply] [--json]`.
+9. Right-click requests are logged to `logs\explorer.log`. The build's self-check now also drops a real file on the menu server, so a packaging mistake fails the build.
+10. The About health check scrolls when it's longer than the window; its last lines used to be cut off.
+11. `packaging\check_explorer_menu.py` lists, or runs, the right-click menu Explorer builds for some files, without clicking.
+
+On Windows 11 the entries are under **Show more options** (Shift+right-click), like every classic menu entry.
+
+## 2.3.0 — 23 Nov 2026
+
+**Claude can now look inside your files, as an alternative to Gemini.**
+
+1. **Settings › AI help** (the section that was called Gemini) has a new **AI service** box: *Gemini (Google)* or *Claude (Anthropic)*. Gemini stays the choice until you change it, so nothing is different after updating.
+2. Claude does everything Gemini does here: it picks the category, names a content subfolder, reuses a look-alike folder instead of making a twin, and describes files with meaningless names. Files it sorted show **Claude** as the source in the preview and in Activity.
+3. Claude needs its own key, in the `ANTHROPIC_API_KEY` environment variable. Like the Gemini key, it is never written to the settings file or the log. The section says whether the key for the service you picked was found.
+4. The model is `claude-opus-5-5` unless you change **Claude model**. `claude-haiku-5-5` costs far less per file. Claude's API is paid for by use; there is no free allowance.
+5. The same switches decide what may be sent to either service: images, PDF files and document text. A file over 12 MB is never sent.
+6. Pictures Claude can't read as they are (BMP, TIFF and the like), and pictures over 5 MB, are sent as a smaller JPEG copy. The file on your PC is not changed.
+7. If Claude can't be reached, declines a file or the key is refused, the file is sorted by your rules and its type, as with Gemini, and the Organize page says why. It's also noted in the app log and shown in the About health check until the service answers again; this now applies to Gemini too. A refused key stops further attempts for that run, so the rest of the files don't wait.
+8. In the settings file it's `"ai_provider": "claude"` and `"claude": {"model": "claude-opus-5-5", "effort": "low"}`. `python -m smart_sorter check` reports the service in use.
+
+## 2.2.2 — 22 Nov 2026
+
+1. **Pick several files at once on Storage.** Big files, Old files and Google Drive now have a tick box beside each file. Clicking a box adds that file to the selection, or takes it out, and leaves the others ticked. *Recycle selected* and *Move to Google Drive* then act on every ticked file together.
+2. The box in the heading of Big files and Old files, or Ctrl+A, ticks every file that can be cleared, and clicking it again unticks them all. On Google Drive, a group's box ticks every file in that group. Locked files (Windows, app and project files) have a grey box and are never ticked.
+3. Above the list, the count and total size of what's ticked show as you pick ("3 files selected · 320.7 MB"). The right-click menu says how many files it will move.
+4. Clicking a file's name still selects just that file, and Ctrl+click and Shift+click work as before. Double-clicking a box doesn't open the file. *Show file* shows the row you clicked last.
+
 ## 2.2.1 — 18 Nov 2026
 
 1. **The tray icon no longer goes missing after a restart.** When the app opens at sign-in before the taskbar is ready, Windows can turn the icon away. 2.2.0 then gave up for the whole session, so closing the window offered to quit and stop auto-tidy. Now the icon keeps trying (after 1 s, 2 s, 4 s and so on, then every 30 s) and shows up as soon as the taskbar is ready.

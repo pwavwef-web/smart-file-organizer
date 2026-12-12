@@ -118,16 +118,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--folder", help="Preview this folder straight away (used by the Explorer menu)")
     parser.add_argument("--background", action="store_true", help="Start minimized (used at sign-in)")
     parser.add_argument("--self-check", action="store_true", help=argparse.SUPPRESS)  # used by the build
-    parser.add_argument("folder_arg", nargs="?", help=argparse.SUPPRESS)
-    args, _ = parser.parse_known_args(argv)
-    args.folder = args.folder or args.folder_arg
+    # Explorer's file menu: COM starts us with "--explorer sort -Embedding" and drops the selection on us.
+    parser.add_argument("--explorer", choices=("sort", "preview"), help=argparse.SUPPRESS)
+    parser.add_argument("--register-shell", action="store_true", help=argparse.SUPPRESS)  # used by Setup
+    parser.add_argument("--unregister-shell", action="store_true", help=argparse.SUPPRESS)  # used by Setup
+    parser.add_argument("paths", nargs="*", help=argparse.SUPPRESS)
+    args, extra = parser.parse_known_args(argv)
+    flags = {item.lstrip("-/").casefold() for item in [*extra, *args.paths] if item[:1] in "-/"}
+    args.embedding = "embedding" in flags
+    args.paths = [item for item in args.paths if item.lstrip("-/").casefold() != "embedding"]
+    if not args.explorer and not args.folder and args.paths:
+        # One folder (the old "SmartFileOrganizer.exe <folder>") previews it; files dropped on the
+        # app's icon, or several items, preview just those.
+        if len(args.paths) == 1 and Path(args.paths[0]).is_dir():
+            args.folder = args.paths[0]
+        else:
+            args.explorer = "preview"
     return args
 
 
 SELF_CHECK_MODULES = ("smart_sorter.ui", "smart_sorter.tray", "smart_sorter.storage", "smart_sorter.ui_storage",
                       "smart_sorter.ui_find", "smart_sorter.notifier", "smart_sorter.deepclean", "smart_sorter.cloud",
                       "smart_sorter.similar", "smart_sorter.space_watch", "smart_sorter.storecache",
-                      "smart_sorter.ui_cleanup", "smart_sorter.ui_cloud", "smart_sorter.schedule", "sqlite3", "http.server", "PIL.Image",
+                      "smart_sorter.ui_cleanup", "smart_sorter.ui_cloud", "smart_sorter.schedule",
+                      "smart_sorter.explorer", "sqlite3", "http.server", "PIL.Image",
                       "PIL.ImageTk", "PIL.ImageDraw", "pypdf")
 
 
@@ -136,13 +150,19 @@ def self_check() -> int:
 
     The build runs the frozen exe with ``--self-check`` so a missing module,
     asset or Tcl/Tk runtime fails the build instead of the user's first launch.
-    Exit codes: 0 fine, 2 an import or Tcl failed, 3 a bundled asset is missing.
+    Exit codes: 0 fine, 2 an import or Tcl failed, 3 a bundled asset is missing,
+    4 Explorer's menu server can't take a dropped file.
     """
     import importlib
 
     try:
         for name in SELF_CHECK_MODULES:
             importlib.import_module(name)
+        import anthropic
+
+        # Claude's client loads its parts on first use: touch the ones sorting calls. No network.
+        claude = anthropic.Anthropic(api_key="self-check")
+        claude.messages.create, claude.beta.messages.create  # noqa: B018
         import tkinter
 
         root = tkinter.Tk()  # proves the bundled Tcl/Tk loads; never shown
@@ -155,7 +175,14 @@ def self_check() -> int:
         load_settings(assets / "default_config.json")
     except (OSError, *CONFIG_ERRORS):
         return 3
-    return 0 if (assets / "organizer.ico").is_file() else 3
+    if not (assets / "organizer.ico").is_file():
+        return 3
+    from . import explorer
+
+    try:
+        return 0 if explorer.self_check() else 4
+    except Exception:
+        return 4
 
 
 def _report_start_failure(directory: Path) -> None:
@@ -178,15 +205,67 @@ def _report_start_failure(directory: Path) -> None:
         pass
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(sys.argv[1:] if argv is None else argv)
-    if args.self_check:
-        return self_check()
-    directory = user_data_dir()
-    instance = SingleInstance()
+def shell_menu(enabled: bool) -> int:
+    """Add or remove the Explorer right-click menus (Setup runs this)."""
+    from . import explorer
+
+    try:
+        explorer.register() if enabled else explorer.unregister()
+    except OSError:
+        return 1
+    return 0
+
+
+def run_explorer_verb(action: str, paths: list[str], *, embedding: bool, directory: Path) -> int:
+    """Explorer's *Sort now* / *Preview* on selected files.
+
+    With ``-Embedding`` COM started us to receive the selection (see
+    explorer.py). An open window gets the request; otherwise *Preview* opens
+    the app, and *Sort now* sorts here, shows a notification and exits.
+    """
+    from . import explorer
+
+    applog.setup(directory, version=__version__, name=explorer.LOG_NAME)
+    try:
+        if embedding:
+            paths = explorer.receive_selection(action)
+        paths = [path for path in paths if path]
+        log.info("Explorer asked to %s %d item(s)", action, len(paths))
+        if not paths:
+            return 0
+        instance = SingleInstance()
+        if instance.already_running:
+            write_handoff(directory, {"explorer": action, "files": paths})
+            explorer.allow_foreground()
+            instance.release()
+            return 0
+        if action == "preview":
+            applog.shutdown()  # the app keeps its own log
+            return run_app(directory, files=paths, instance=instance)
+        instance.release()  # a quick sort must never stop the app from opening meanwhile
+        try:
+            config = prepare_user_config()
+        except CONFIG_ERRORS as exc:
+            from . import notifier
+
+            log.error("Settings couldn't be read: %s", exc)
+            notifier.notify("Smart File Organizer", "Your settings file couldn't be read, so nothing was moved. "
+                                                    "Open the app to put it right.")
+            return 1
+        return explorer.sort_now(paths, config)
+    except Exception:
+        log.exception("The Explorer menu request failed")
+        return 1
+    finally:
+        applog.shutdown()
+
+
+def run_app(directory: Path, *, folder: str | None = None, files: list[str] | None = None,
+            background: bool = False, instance: SingleInstance | None = None) -> int:
+    instance = instance or SingleInstance()
     if instance.already_running:
         # Hand the request to the open window instead of starting a second one.
-        write_handoff(directory, {"folder": args.folder or "", "show": not args.background})
+        write_handoff(directory, {"folder": folder or "", "show": not background})
         return 0
     applog.setup(directory, version=__version__)
     try:
@@ -197,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             config = directory / "config.json"
             notice = repair_user_config(config)
         from .ui import run
-        code = run(config, handoff_dir=directory, start_folder=args.folder, background=args.background,
+        code = run(config, handoff_dir=directory, start_folder=folder, start_files=files, background=background,
                    notice=notice)
         log.info("Closed normally")
         return code
@@ -207,6 +286,18 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         instance.release()
         applog.shutdown()
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.self_check:
+        return self_check()
+    if args.register_shell or args.unregister_shell:
+        return shell_menu(args.register_shell)
+    directory = user_data_dir()
+    if args.explorer:
+        return run_explorer_verb(args.explorer, args.paths, embedding=args.embedding, directory=directory)
+    return run_app(directory, folder=args.folder, background=args.background)
 
 
 if __name__ == "__main__":

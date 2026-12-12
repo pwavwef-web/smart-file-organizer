@@ -346,6 +346,11 @@ class UIFlowTests(unittest.TestCase):
         self.assertIn(str(other), self.app.ui_state.recent_folders)
 
 
+def _image(value: object) -> str:
+    """A row's or heading's image name (Tk hands back a string or a 1-tuple)."""
+    return str(value[0] if isinstance(value, tuple) and value else value)
+
+
 class _FakeScan:
     """Stands in for a scan that is still running."""
 
@@ -476,6 +481,61 @@ class StoragePageTests(UIFlowTests.__bases__[0]):  # a plain TestCase sharing th
         self.assertNotIn("big.iso", [tree.item(iid, "values")[0] for iid in tree.get_children()])
         batch = self.app.history_data[0]
         self.assertEqual((batch["kind"], batch["count"]), ("recycle", 1))
+
+    def test_big_files_tick_several_and_recycle_them_together(self) -> None:
+        disk = self.make_disk()
+        (disk / "Downloads" / "movie.mkv").write_bytes(os.urandom(300_000))
+        (disk / "Desktop" / "app" / "node_modules").mkdir(parents=True)
+        (disk / "Desktop" / "app" / "node_modules" / "engine.bin").write_bytes(os.urandom(250_000))
+        self.use_disk(disk)
+        self.app._show_page("storage")
+        self.app.storage_tab_var.set("biggest")
+        self.app._storage_tab_changed()
+        self.app.start_storage_scan()
+        self.wait_scan()
+        app, tree = self.app, self.app.storage_trees["biggest"]
+        by_name = {tree.item(iid, "values")[0]: iid for iid in tree.get_children()}
+        movie, iso, engine = by_name["movie.mkv"], by_name["big.iso"], by_name["engine.bin"]
+        images = app.check_images
+        self.assertEqual(_image(tree.item(movie, "image")), str(images["off"]))
+        self.assertEqual(_image(tree.item(engine, "image")), str(images["locked"]))  # project files never tick
+        # each box adds its row; nothing else is dropped
+        app._tick_rows("biggest", movie)
+        app._tick_rows("biggest", iso)
+        self.root.update()
+        self.assertEqual(set(tree.selection()), {movie, iso})
+        self.assertEqual(_image(tree.item(movie, "image")), str(images["on"]))
+        self.assertEqual(_image(tree.heading("#0", "image")), str(images["some"]))
+        self.assertIn("2 files selected", app.storage_hint.cget("text"))
+        app._tick_rows("biggest", iso)  # a second click unticks
+        self.root.update()
+        self.assertEqual(tree.selection(), (movie,))
+        self.assertEqual(_image(tree.item(iso, "image")), str(images["off"]))
+        app._tick_rows("biggest", engine)  # a locked box does nothing
+        self.assertEqual(tree.selection(), (movie,))
+        # the heading box (or Ctrl+A) ticks every row that can be cleared, and again unticks them
+        app.tick_all("biggest")
+        self.root.update()
+        ready = [iid for iid in tree.get_children() if iid != engine]
+        self.assertEqual(set(tree.selection()), set(ready))
+        self.assertEqual(_image(tree.heading("#0", "image")), str(images["on"]))
+        app.tick_all("biggest")
+        self.root.update()
+        self.assertEqual(tree.selection(), ())
+        self.assertEqual(_image(tree.heading("#0", "image")), str(images["off"]))
+        app._tick_rows("biggest", movie)
+        app._tick_rows("biggest", iso)
+        with patch("smart_sorter.ui.messagebox.askyesno", return_value=True) as ask:
+            app._recycle_selected("biggest")
+            self.wait()
+        self.assertIn("Move 2 files", ask.call_args.args[1])
+        self.assertFalse((disk / "Downloads" / "movie.mkv").exists())
+        self.assertFalse((disk / "Downloads" / "big.iso").exists())
+        self.assertTrue((disk / "Desktop" / "app" / "node_modules" / "engine.bin").exists())
+        names = [tree.item(iid, "values")[0] for iid in tree.get_children()]
+        self.assertNotIn("movie.mkv", names)
+        self.assertEqual(tree.selection(), ())
+        self.assertNotIn("selected", app.storage_hint.cget("text"))
 
     def test_another_task_finishing_mid_scan_keeps_clean_up_off(self) -> None:
         self.use_disk(self.make_disk())

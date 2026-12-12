@@ -1,6 +1,6 @@
 #define AppName "Smart File Organizer"
 #ifndef AppVersion
-  #define AppVersion "2.2.1"
+  #define AppVersion "2.4.0"
 #endif
 
 [Setup]
@@ -40,7 +40,7 @@ ChangesAssociations=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Easy access:"
-Name: "contextmenu"; Description: "Add ""Tidy with Smart File Organizer"" to the folder right-click menu"; GroupDescription: "Easy access:"
+Name: "contextmenu"; Description: "Add Smart File Organizer to the right-click menu for files and folders"; GroupDescription: "Easy access:"
 
 [Files]
 Source: "..\dist\SmartFileOrganizer\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -55,15 +55,23 @@ Name: "{group}\{#AppName}"; Filename: "{app}\SmartFileOrganizer.exe"; AppUserMod
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\SmartFileOrganizer.exe"; Tasks: desktopicon; AppUserModelID: "SmartFileOrganizer.Desktop"
 
 [Registry]
-; Right-click a folder (or the empty space inside one) -> preview it straight away.
-Root: HKA; Subkey: "Software\Classes\Directory\shell\SmartFileOrganizer"; ValueType: string; ValueName: ""; ValueData: "Tidy with Smart File Organizer"; Tasks: contextmenu; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\Directory\shell\SmartFileOrganizer"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\SmartFileOrganizer.exe"",0"; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\Directory\shell\SmartFileOrganizer\command"; ValueType: string; ValueName: ""; ValueData: """{app}\SmartFileOrganizer.exe"" --folder ""%1"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\SmartFileOrganizer"; ValueType: string; ValueName: ""; ValueData: "Tidy this folder with Smart File Organizer"; Tasks: contextmenu; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\SmartFileOrganizer"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\SmartFileOrganizer.exe"",0"; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\SmartFileOrganizer\command"; ValueType: string; ValueName: ""; ValueData: """{app}\SmartFileOrganizer.exe"" --folder ""%V"""; Tasks: contextmenu
+; The app writes its Explorer menus itself (SmartFileOrganizer.exe --register-shell, run below), so
+; Setup and Settings › App always agree. These lines only make sure uninstalling removes every key,
+; even if the app can no longer run by then.
+Root: HKA; Subkey: "Software\Classes\*\shell\SmartFileOrganizer"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKA; Subkey: "Software\Classes\SmartFileOrganizer.FilesMenu"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKA; Subkey: "Software\Classes\CLSID\{{98863A73-E6DE-4E3A-ACD2-897E15502236}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKA; Subkey: "Software\Classes\CLSID\{{59E63D57-9012-40E1-A6D5-DF8E07A082D0}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKA; Subkey: "Software\Classes\Directory\shell\SmartFileOrganizer"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKA; Subkey: "Software\Classes\Directory\Background\shell\SmartFileOrganizer"; ValueType: none; Flags: uninsdeletekey dontcreatekey
 ; The app may add an "open at sign-in" entry from Settings; remove it on uninstall.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "SmartFileOrganizer"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
+; Right-click menus: "Smart File Organizer > Sort now / Preview" on files, "Tidy with..." on folders.
+Filename: "{app}\SmartFileOrganizer.exe"; Parameters: "--register-shell"; StatusMsg: "Adding Smart File Organizer to Explorer's right-click menu..."; Tasks: contextmenu; Flags: runhidden waituntilterminated
+Filename: "{app}\SmartFileOrganizer.exe"; Parameters: "--unregister-shell"; Tasks: not contextmenu; Flags: runhidden waituntilterminated
 Filename: "{app}\SmartFileOrganizer.exe"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\SmartFileOrganizer.exe"; Parameters: "--unregister-shell"; RunOnceId: "RemoveExplorerMenu"; Flags: runhidden waituntilterminated

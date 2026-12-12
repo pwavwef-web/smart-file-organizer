@@ -36,6 +36,18 @@ class GeminiSettings:
 
 
 @dataclass(frozen=True)
+class ClaudeSettings:
+    """Claude as the AI that looks inside files (``"claude"`` in the settings file).
+
+    Picked with ``"ai_provider": "claude"``. The switches under ``"gemini"``
+    (on/off, what may be sent, subfolders, descriptions) apply to whichever AI is picked.
+    """
+
+    model: str = "claude-opus-5-5"
+    effort: str = "low"  # how hard Claude thinks per file: low is plenty for sorting
+
+
+@dataclass(frozen=True)
 class NotificationSettings:
     enabled: bool
     max_files: int
@@ -83,10 +95,33 @@ class Settings:
     on_name_clash: str = "versions"
     storage: StorageSettings = StorageSettings()
     schedule: TidySchedule = TidySchedule()
+    # Which AI looks inside files when ``gemini.enabled`` is on: "gemini" or "claude".
+    ai_provider: str = "gemini"
+    claude: ClaudeSettings = ClaudeSettings()
 
 
 _DUPLICATE_POLICIES = {"version", "skip", "separate"}
 NAME_CLASH_POLICIES = ("versions", "number")
+AI_PROVIDERS = ("gemini", "claude")
+CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def ai_service(settings: Settings) -> tuple[str, str, str]:
+    """The AI the settings pick: (display name, model, API key environment variable)."""
+    if settings.ai_provider == "claude":
+        return "Claude", settings.claude.model, "ANTHROPIC_API_KEY"
+    return "Gemini", settings.gemini.model, "GEMINI_API_KEY"
+
+
+def _claude_settings(raw: Any) -> ClaudeSettings:
+    if raw is None:
+        return ClaudeSettings()
+    if not isinstance(raw, dict):
+        raise ValueError("claude must be an object")
+    effort = str(raw.get("effort", "low")).strip().casefold()
+    if effort not in CLAUDE_EFFORTS:
+        raise ValueError(f"claude.effort must be one of {list(CLAUDE_EFFORTS)}")
+    return ClaudeSettings(model=str(raw.get("model", "")).strip() or "claude-opus-5-5", effort=effort)
 DEFAULT_IGNORED_EXTENSIONS = (".crdownload", ".download", ".opdownload", ".part", ".partial", ".tmp")
 
 
@@ -160,6 +195,9 @@ def load_settings(path: Path) -> Settings:
     on_name_clash = str(raw.get("on_name_clash", "versions")).casefold()
     if on_name_clash not in NAME_CLASH_POLICIES:
         raise ValueError(f"on_name_clash must be one of {list(NAME_CLASH_POLICIES)}")
+    ai_provider = str(raw.get("ai_provider", "gemini")).strip().casefold()
+    if ai_provider not in AI_PROVIDERS:
+        raise ValueError(f"ai_provider must be one of {list(AI_PROVIDERS)}")
     minimum_confidence = max(0.0, min(1.0, float(raw.get("minimum_confidence", 0.0))))
     review_location = validate_template(
         str(raw.get("review_location", "{Library}\\Review\\{category}")),
@@ -224,4 +262,6 @@ def load_settings(path: Path) -> Settings:
         on_name_clash=on_name_clash,
         storage=_storage_settings(raw.get("storage"), base),
         schedule=TidySchedule.from_raw(raw.get("schedule")),
+        ai_provider=ai_provider,
+        claude=_claude_settings(raw.get("claude")),
     )

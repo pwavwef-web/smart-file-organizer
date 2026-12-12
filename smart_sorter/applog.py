@@ -34,8 +34,8 @@ def log_dir(data_dir: Path) -> Path:
     return data_dir / LOG_FOLDER
 
 
-def log_path(data_dir: Path) -> Path:
-    return log_dir(data_dir) / LOG_NAME
+def log_path(data_dir: Path, name: str = LOG_NAME) -> Path:
+    return log_dir(data_dir) / name
 
 
 class _LogStream(io.TextIOBase):
@@ -78,14 +78,16 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
               exc_info=(args.exc_type, args.exc_value, args.exc_traceback))  # type: ignore[arg-type]
 
 
-def setup(data_dir: Path, *, version: str, level: int = logging.INFO) -> Path | None:
-    """Start logging to ``<data_dir>/logs/app.log``. Safe to call more than once.
+def setup(data_dir: Path, *, version: str, level: int = logging.INFO, name: str = LOG_NAME) -> Path | None:
+    """Start logging to ``<data_dir>/logs/app.log`` (or ``name``). Safe to call more than once.
 
+    Short-lived helper processes (Explorer's menu) pass their own ``name`` so
+    they never hold the app's log open while the app rotates it.
     Returns the log path, or None when the folder can't be written (the app
     then runs without a log rather than not at all).
     """
     global _handler, _crash_file
-    path = log_path(data_dir)
+    path = log_path(data_dir, name)
     if _handler is None:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
